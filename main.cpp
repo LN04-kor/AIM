@@ -3,18 +3,18 @@
 #include <cstddef>
 #include <stdexcept>
 
-float LossFunction(float prediction, float target)
+float SquaredError(float prediction, float target)
 {
     float diff = prediction - target;
     return diff * diff;
 }
 
-float SquaredLossFunction(float prediction, float target)
+float LossDerivative(float prediction, float target)
 {
     return 2.0f * (prediction - target);
 }
 
-float FowardPropagation(const std::vector<float> &weights, const std::vector<float> &inputs, float bias)
+float ForwardPropagation(const std::vector<float> &weights, const std::vector<float> &inputs, float bias)
 {
     if (weights.size() != inputs.size())
     {
@@ -36,7 +36,7 @@ float ActivationFunction(float z)
     return z >= 0.0f ? z : z * 0.01f; // leaky ReLU 활성화 함수
 }
 
-float SquaredActivationFunction(float z)
+float ActivationDerivative(float z)
 {
     return z >= 0.0f ? 1.0f : 0.01f;
 }
@@ -44,16 +44,19 @@ float SquaredActivationFunction(float z)
 int main()
 {
     float z = 0.0f;
-    float Output = 0.0f;
+    float output = 0.0f;
+    float bias = 0.1f;
+    float target = 4.0f;
+    float loss = 0.0f;
+    float value = 0.0f;
+    float gradient = 0.0f;
     std::vector<float> weights = {1.0f, 2.0f, 3.0f};
     std::vector<float> inputs = {0.5f, -0.2f, 0.8f};
 
-    float bias = 0.1f;
     try
     {
-        z = FowardPropagation(weights, inputs, bias);
-        Output = ActivationFunction(z);
-        printf("Value: %f |", Output);
+        z = ForwardPropagation(weights, inputs, bias);
+        output = ActivationFunction(z);
     }
     catch (const std::invalid_argument &e)
     {
@@ -61,6 +64,11 @@ int main()
         return 1;
     }
 
-    printf("Loss: %f\n", LossFunction(Output, 4.0f) * SquaredActivationFunction(z)); // 예측값과 목표값을 비교하여 손실 계산
+    value = output;
+    loss = SquaredError(output, target);
+    gradient = LossDerivative(output, target) * ActivationDerivative(z);
+
+    std::printf("Value: %f | Loss: %f | Gradient: %f\n", value, loss, gradient);
+
     return 0;
 }
