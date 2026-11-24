@@ -1,0 +1,14 @@
+/build/
+/out/
+
+*.exe
+*.o
+*.obj
+*.a
+*.dll
+*.so
+
+*.bin
+*.ckpt
+
+CMakeUserPresets.json
