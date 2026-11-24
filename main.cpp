@@ -48,8 +48,8 @@ int main()
     float bias = 0.1f;
     float target = 4.0f;
     float loss = 0.0f;
-    float value = 0.0f;
     float gradient = 0.0f;
+
     std::vector<float> weights = {1.0f, 2.0f, 3.0f};
     std::vector<float> inputs = {0.5f, -0.2f, 0.8f};
 
@@ -64,11 +64,10 @@ int main()
         return 1;
     }
 
-    value = output;
     loss = SquaredError(output, target);
     gradient = LossDerivative(output, target) * ActivationDerivative(z);
 
-    std::printf("Value: %f | Loss: %f | Gradient: %f\n", value, loss, gradient);
+    std::printf("Value: %f | Loss: %f | Gradient: %f\n", output, loss, gradient);
 
     return 0;
 }
