@@ -23,6 +23,8 @@ ssize_t __real_write(int, const void *, size_t);
 int __real_fsync(int);
 int __real_renameat(int, const char *, int, const char *);
 struct dirent *__real_readdir(DIR *);
+ssize_t __real_read(int, void *, size_t);
+int __real_openat(int, const char *, int, ...);
 
 static int short_writes;          /* write at most 1 byte per call */
 static int write_fail_errno;      /* fail write() with this errno */
@@ -30,6 +32,8 @@ static int fsync_fail_errno;      /* fail fsync() with this errno */
 static int fsync_fail_at;         /* if > 0: only the N-th fsync() from now fails */
 static int fsync_calls;
 static int readdir_fail_at;       /* if > 0: the N-th readdir() from now fails with EIO */
+static int read_fail_at;          /* if > 0: the N-th read() from now fails with EIO */
+static int open_features_errno;   /* fail openat() of ".../features" for reading */
 static const char *rename_fail_to; /* fail renameat() whose target name equals this */
 
 ssize_t __wrap_write(int fd, const void *buf, size_t n)
@@ -47,6 +51,30 @@ int __wrap_fsync(int fd)
         return -1;
     }
     return __real_fsync(fd);
+}
+
+ssize_t __wrap_read(int fd, void *buf, size_t n)
+{
+    if (read_fail_at > 0 && --read_fail_at == 0) { errno = EIO; return -1; }
+    return __real_read(fd, buf, n);
+}
+
+#include <stdarg.h>
+int __wrap_openat(int dfd, const char *path, int flags, ...)
+{
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, mode_t);
+        va_end(ap);
+    }
+    size_t n = strlen(path);
+    if (open_features_errno && !(flags & O_CREAT) && n >= 8 && strcmp(path + n - 8, "features") == 0) {
+        errno = open_features_errno;
+        return -1;
+    }
+    return __real_openat(dfd, path, flags, mode);
 }
 
 struct dirent *__wrap_readdir(DIR *d)
@@ -69,6 +97,8 @@ static void no_faults(void)
     fsync_fail_at = 0;
     fsync_calls = 0;
     readdir_fail_at = 0;
+    read_fail_at = 0;
+    open_features_errno = 0;
     rename_fail_to = NULL;
 }
 
@@ -330,9 +360,11 @@ static void test_valid(void)
     commit(CORE_LOG);
     raw_gen("2", "core\ntime\n");
     CHECK_EQ(pkos_gen_valid(st, 1, cat, err, sizeof err), 0);
-    CHECK_EQ(pkos_gen_valid(st, 2, cat, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_valid(st, 2, cat, err, sizeof err), 1);      /* unsatisfied */
     CHECK(strstr(err, "log.write@1") != NULL);
-    CHECK_EQ(pkos_gen_valid(st, 3, cat, err, sizeof err), -1);
+    raw_gen("3", "core\nghost\n");
+    CHECK_EQ(pkos_gen_valid(st, 3, cat, err, sizeof err), 1);      /* unknown feature */
+    CHECK_EQ(pkos_gen_valid(st, 4, cat, err, sizeof err), -1);     /* missing */
     rm_rf(st);
 }
 
@@ -353,9 +385,25 @@ static void test_switch(void)
     new_state();
     commit(CORE_LOG);
     commit(ALL);
-    CHECK_EQ(pkos_gen_switch(st, 1, err, sizeof err), 0);
+    CHECK_EQ(pkos_gen_switch(st, 1, cat, err, sizeof err), 0);
     CHECK_EQ(cur(), 1);
-    CHECK_EQ(pkos_gen_switch(st, 7, err, sizeof err), -1);   /* missing */
+    CHECK_EQ(pkos_gen_switch(st, 7, cat, err, sizeof err), -1);   /* missing */
+    CHECK_EQ(cur(), 1);
+    rm_rf(st);
+}
+
+static void test_switch_refuses_invalid(void)
+{
+    new_state();
+    commit(CORE_LOG);
+    raw_gen("2", "core\nghost\n");
+    raw_gen("3", "core\ntime\n");
+    raw_gen("4", "logging\ncore\n");
+    CHECK_EQ(pkos_gen_switch(st, 2, cat, err, sizeof err), -1);
+    CHECK(strstr(err, "ghost") != NULL);
+    CHECK_EQ(pkos_gen_switch(st, 3, cat, err, sizeof err), -1);
+    CHECK(strstr(err, "log.write@1") != NULL);
+    CHECK_EQ(pkos_gen_switch(st, 4, cat, err, sizeof err), -1);
     CHECK_EQ(cur(), 1);
     rm_rf(st);
 }
@@ -478,7 +526,7 @@ static void expect_read_error(const char *content, const char *what)
     pkos_set s = 0xabc;
     new_state();
     raw_gen("1", content);
-    if (pkos_gen_read(st, 1, cat, &s, err, sizeof err) != -1 || s != 0xabc)
+    if (pkos_gen_read(st, 1, cat, &s, err, sizeof err) != 1 || s != 0xabc)
         fprintf(stderr, "  accepted malformed generation: %s\n", what), check_failures++;
     rm_rf(st);
 }
@@ -517,7 +565,7 @@ static void test_read_size_boundary(void)
         text[n] = '\0';
         new_state();
         raw_gen("1", text);
-        CHECK_EQ(pkos_gen_read(st, 1, cat, &s, err, sizeof err), -1);
+        CHECK_EQ(pkos_gen_read(st, 1, cat, &s, err, sizeof err), 1);
         CHECK_EQ(strstr(err, "larger than") != NULL, extra == 1);
         rm_rf(st);
     }
@@ -536,7 +584,7 @@ static void test_read_rejects_fifo_without_hanging(void)
     CHECK_EQ(mkfifo(path, 0644), 0);
     signal(SIGALRM, on_alarm);
     alarm(5);
-    CHECK_EQ(pkos_gen_read(st, 1, cat, &s, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_read(st, 1, cat, &s, err, sizeof err), 1);   /* exists, not usable */
     alarm(0);
     rm_rf(st);
 }
@@ -545,7 +593,112 @@ static void test_read_missing_generation(void)
 {
     pkos_set s = 0;
     new_state();
+    CHECK_EQ(pkos_gen_read(st, 3, cat, &s, err, sizeof err), -1);   /* nothing to judge */
+    commit(CORE_LOG);
     CHECK_EQ(pkos_gen_read(st, 3, cat, &s, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_valid(st, 3, cat, err, sizeof err), -1);
+    rm_rf(st);
+}
+
+/* A canonical generation entry whose content is broken is "invalid" (1), so
+ * rollback can skip it; it is not an I/O error. */
+static void test_read_broken_entry_is_invalid(void)
+{
+    pkos_set s = 0x55;
+    new_state();
+    commit(CORE_LOG);
+    mk("generations/2");                               /* directory without features */
+    put("generations/3", "core\n");                    /* regular file, not a directory */
+    CHECK_EQ(pkos_gen_read(st, 2, cat, &s, err, sizeof err), 1);
+    CHECK_EQ(pkos_gen_read(st, 3, cat, &s, err, sizeof err), 1);
+    CHECK_EQ(pkos_gen_valid(st, 2, cat, err, sizeof err), 1);
+    CHECK_EQ(s, 0x55);
+    rm_rf(st);
+}
+
+/* Id 0 is not a generation id anywhere: list and current ignore/reject it, so
+ * read, valid and switch must too, even if a directory "0" exists. */
+static void test_id_zero_rejected_everywhere(void)
+{
+    pkos_set s = 0x55;
+    new_state();
+    commit(CORE_LOG);
+    raw_gen("0", "core\nlogging\n");
+    CHECK_EQ(pkos_gen_read(st, 0, cat, &s, err, sizeof err), -1);
+    CHECK_EQ(s, 0x55);
+    CHECK_EQ(pkos_gen_valid(st, 0, cat, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_switch(st, 0, cat, err, sizeof err), -1);
+    CHECK_EQ(cur(), 1);                                 /* current still readable */
+    rm_rf(st);
+}
+
+static void test_read_io_error_is_error(void)
+{
+    pkos_set s = 0x55;
+    new_state();
+    commit(CORE_LOG);
+    read_fail_at = 1;
+    CHECK_EQ(pkos_gen_read(st, 1, cat, &s, err, sizeof err), -1);
+    CHECK(strstr(err, strerror(EIO)) != NULL);
+    read_fail_at = 1;
+    CHECK_EQ(pkos_gen_valid(st, 1, cat, err, sizeof err), -1);
+    no_faults();
+    CHECK_EQ(s, 0x55);
+    rm_rf(st);
+}
+
+static void test_open_error_is_error(void)
+{
+    unsigned id = 31;
+    pkos_set s = 0x55;
+    new_state();
+    commit(CORE_LOG);
+    commit(ALL);
+    open_features_errno = EMFILE;
+    CHECK_EQ(pkos_gen_read(st, 1, cat, &s, err, sizeof err), -1);
+    CHECK(strstr(err, strerror(EMFILE)) != NULL);
+    CHECK_EQ(pkos_gen_valid(st, 1, cat, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_switch(st, 1, cat, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_rollback(st, cat, &id, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_latest_valid(st, cat, &id, err, sizeof err), -1);
+    no_faults();
+    CHECK_EQ(s, 0x55);
+    CHECK_EQ(id, 31);
+    CHECK_EQ(cur(), 2);
+    rm_rf(st);
+}
+
+/* An I/O error while judging a candidate must stop rollback, not make it skip
+ * to an older generation as if the candidate were invalid. */
+static void test_rollback_io_error_does_not_skip(void)
+{
+    unsigned id = 31;
+    new_state();
+    commit(CORE_LOG);
+    commit(ALL);
+    commit(CORE_LOG);
+    read_fail_at = 1;                                   /* reading generation 2 fails */
+    CHECK_EQ(pkos_gen_rollback(st, cat, &id, err, sizeof err), -1);
+    no_faults();
+    CHECK_EQ(id, 31);
+    CHECK_EQ(cur(), 3);
+    rm_rf(st);
+}
+
+static void test_latest_valid_io_error_does_not_skip(void)
+{
+    unsigned id = 31;
+    new_state();
+    commit(CORE_LOG);
+    commit(ALL);
+    read_fail_at = 1;                                   /* reading generation 2 fails */
+    CHECK_EQ(pkos_gen_latest_valid(st, cat, &id, err, sizeof err), -1);
+    no_faults();
+    CHECK_EQ(id, 31);
+    read_fail_at = 3;   /* generation 2 takes 2 reads (data, EOF) and wins; 1 is never read */
+    CHECK_EQ(pkos_gen_latest_valid(st, cat, &id, err, sizeof err), 0);
+    no_faults();
+    CHECK_EQ(id, 2);
     rm_rf(st);
 }
 
@@ -674,11 +827,11 @@ static void test_switch_and_rollback_final_fsync_error(void)
     no_faults();
     fsync_fail_errno = EIO;
     fsync_fail_at = 1;
-    CHECK_EQ(pkos_gen_switch(st, 1, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_switch(st, 1, cat, err, sizeof err), -1);
     no_faults();
     CHECK_EQ(cur(), 1);                  /* documented exception: link replaced */
     CHECK(exists("generations/1/features"));
-    pkos_gen_switch(st, 3, err, sizeof err);
+    pkos_gen_switch(st, 3, cat, err, sizeof err);
     no_faults();
     fsync_fail_errno = EIO;
     fsync_fail_at = 1;
@@ -745,7 +898,7 @@ static void test_switch_link_rename_error(void)
     commit(CORE_LOG);
     commit(ALL);
     rename_fail_to = "current";
-    CHECK_EQ(pkos_gen_switch(st, 1, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_switch(st, 1, cat, err, sizeof err), -1);
     no_faults();
     CHECK_EQ(cur(), 2);
     rm_rf(st);
@@ -834,6 +987,7 @@ int main(void)
     RUN(test_rollback_skips_invalid_generations);
     RUN(test_rollback_without_current);
     RUN(test_switch);
+    RUN(test_switch_refuses_invalid);
     RUN(test_latest_valid);
     RUN(test_list_ignores_non_canonical_names);
     RUN(test_list_sorted_numerically);
@@ -847,6 +1001,12 @@ int main(void)
     RUN(test_read_size_boundary);
     RUN(test_read_rejects_fifo_without_hanging);
     RUN(test_read_missing_generation);
+    RUN(test_read_broken_entry_is_invalid);
+    RUN(test_id_zero_rejected_everywhere);
+    RUN(test_read_io_error_is_error);
+    RUN(test_open_error_is_error);
+    RUN(test_rollback_io_error_does_not_skip);
+    RUN(test_latest_valid_io_error_does_not_skip);
     RUN(test_current_rejects_malformed);
     RUN(test_commit_survives_short_writes);
     RUN(test_commit_write_error);

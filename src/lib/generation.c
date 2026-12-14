@@ -28,17 +28,34 @@ struct ctx {
     size_t errlen;
 };
 
-static int fail(struct ctx *c, const char *fmt, ...)
+static void report(struct ctx *c, const char *fmt, va_list ap)
 {
     if (c->err && c->errlen) {
         char msg[512];
-        va_list ap;
-        va_start(ap, fmt);
         vsnprintf(msg, sizeof msg, fmt, ap);
-        va_end(ap);
         snprintf(c->err, c->errlen, "%s: %s", c->shown, msg);
     }
+}
+
+/* Operation failed (I/O, missing object, bad argument): returns -1. */
+static int fail(struct ctx *c, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    report(c, fmt, ap);
+    va_end(ap);
     return -1;
+}
+
+/* The generation exists but its content is not usable: returns 1. Callers that
+ * search for a usable generation skip these; they never skip a -1. */
+static int invalid(struct ctx *c, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    report(c, fmt, ap);
+    va_end(ap);
+    return 1;
 }
 
 /* Opens state_dir; with `lock`, takes an exclusive flock that serializes writers. */
@@ -150,15 +167,32 @@ static int collect_ids(struct ctx *c, unsigned **out, size_t *count)
     return 0;
 }
 
-/* Opens generations/<id>/features as a regular file (no blocking on FIFOs). */
-static int open_features(struct ctx *c, unsigned id)
+/* Opens generations/<id>/features as a regular file (no blocking on FIFOs).
+ * 0 with *out_fd set; 1 if the generation entry exists but has no usable
+ * features file; -1 if id is not a generation id, the generation does not
+ * exist, or on I/O errors. */
+static int open_features(struct ctx *c, unsigned id, int *out_fd)
 {
     char rel[64];
     struct stat sb;
+    if (id == 0)   /* same id space as list and current: 1..4294967295 */
+        return fail(c, "invalid generation id 0");
     snprintf(rel, sizeof rel, GEN_DIR "/%u/features", id);
     int fd = openat(c->statefd, rel, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
-    if (fd < 0)
-        return fail(c, "generation %u: %s", id, strerror(errno));
+    if (fd < 0) {
+        int e = errno;
+        if (e != ENOENT && e != ENOTDIR)
+            return fail(c, "generation %u: %s", id, strerror(e));
+        snprintf(rel, sizeof rel, GEN_DIR "/%u", id);
+        if (fstatat(c->statefd, rel, &sb, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT || errno == ENOTDIR)
+                return fail(c, "generation %u does not exist", id);
+            return fail(c, "generation %u: %s", id, strerror(errno));
+        }
+        if (!S_ISDIR(sb.st_mode))
+            return invalid(c, "generation %u: not a directory", id);
+        return invalid(c, "generation %u: features file missing", id);
+    }
     if (fstat(fd, &sb) != 0) {
         int e = errno;
         close(fd);
@@ -166,9 +200,10 @@ static int open_features(struct ctx *c, unsigned id)
     }
     if (!S_ISREG(sb.st_mode)) {
         close(fd);
-        return fail(c, "generation %u: features is not a regular file", id);
+        return invalid(c, "generation %u: features is not a regular file", id);
     }
-    return fd;
+    *out_fd = fd;
+    return 0;
 }
 
 static int valid_feature_name(const char *s, size_t n)
@@ -185,9 +220,10 @@ static int read_gen(struct ctx *c, unsigned id, const struct pkos_catalog *cat, 
 {
     static char buf[PKOS_GEN_FILE_MAX + 1];   /* not reentrant; the library is single-threaded */
     size_t len = 0;
-    int fd = open_features(c, id);
-    if (fd < 0)
-        return -1;
+    int fd;
+    int r0 = open_features(c, id, &fd);
+    if (r0 != 0)
+        return r0;
     for (;;) {
         ssize_t r = read(fd, buf + len, sizeof buf - len);
         if (r < 0) {
@@ -205,7 +241,7 @@ static int read_gen(struct ctx *c, unsigned id, const struct pkos_catalog *cat, 
     }
     close(fd);
     if (len > PKOS_GEN_FILE_MAX)
-        return fail(c, "generation %u: file larger than %d bytes", id, PKOS_GEN_FILE_MAX);
+        return invalid(c, "generation %u: file larger than %d bytes", id, PKOS_GEN_FILE_MAX);
 
     pkos_set set = 0;
     char prev[64] = "";
@@ -215,20 +251,20 @@ static int read_gen(struct ctx *c, unsigned id, const struct pkos_catalog *cat, 
         line++;
         char *nl = memchr(buf + pos, '\n', len - pos);
         if (!nl)
-            return fail(c, "generation %u: line %d: missing final newline", id, line);
+            return invalid(c, "generation %u: line %d: missing final newline", id, line);
         size_t n = (size_t)(nl - (buf + pos));
         const char *name = buf + pos;
         if (!valid_feature_name(name, n))
-            return fail(c, "generation %u: line %d: invalid feature name", id, line);
+            return invalid(c, "generation %u: line %d: invalid feature name", id, line);
         char cur[64];
         memcpy(cur, name, n);
         cur[n] = '\0';
         if (line > 1 && strcmp(prev, cur) >= 0)
-            return fail(c, "generation %u: line %d: '%s' not in ascending order or duplicated",
+            return invalid(c, "generation %u: line %d: '%s' not in ascending order or duplicated",
                         id, line, cur);
         int fi = pkos_catalog_feat_index(cat, cur);
         if (fi < 0)
-            return fail(c, "generation %u: line %d: unknown feature '%s'", id, line, cur);
+            return invalid(c, "generation %u: line %d: unknown feature '%s'", id, line, cur);
         set |= 1ULL << fi;
         memcpy(prev, cur, n + 1);
         pos += n + 1;
@@ -237,14 +273,16 @@ static int read_gen(struct ctx *c, unsigned id, const struct pkos_catalog *cat, 
     return 0;
 }
 
+/* 0 valid, 1 invalid (content or dependencies), -1 error. */
 static int valid_gen(struct ctx *c, unsigned id, const struct pkos_catalog *cat)
 {
     pkos_set set;
     char why[256];
-    if (read_gen(c, id, cat, &set) != 0)
-        return -1;
+    int r = read_gen(c, id, cat, &set);
+    if (r != 0)
+        return r;
     if (pkos_graph_check(cat, set, why, sizeof why) != 0)
-        return fail(c, "generation %u: %s", id, why);
+        return invalid(c, "generation %u: %s", id, why);
     return 0;
 }
 
@@ -490,17 +528,16 @@ out:
     return rc;
 }
 
-int pkos_gen_switch(const char *state_dir, unsigned id, char *err, size_t errlen)
+int pkos_gen_switch(const char *state_dir, unsigned id, const struct pkos_catalog *cat,
+                    char *err, size_t errlen)
 {
     struct ctx c;
     if (ctx_open(&c, state_dir, 1, err, errlen) != 0)
         return -1;
     int rc = -1;
-    int fd = open_features(&c, id);
-    if (fd >= 0) {
-        close(fd);
+    /* Never point current at something boot would reject. */
+    if (valid_gen(&c, id, cat) == 0)
         rc = set_current(&c, id) == 0 ? 0 : -1;
-    }
     ctx_close(&c);
     return rc;
 }
@@ -520,8 +557,13 @@ int pkos_gen_rollback(const char *state_dir, const struct pkos_catalog *cat, uns
     if (r != 0 || collect_ids(&c, &ids, &n) != 0)
         goto out;
     for (size_t i = n; i-- > 0;) {
-        if (ids[i] >= cur || valid_gen(&c, ids[i], cat) != 0)
+        if (ids[i] >= cur)
             continue;
+        int v = valid_gen(&c, ids[i], cat);
+        if (v == 1)
+            continue;          /* invalid: skip */
+        if (v != 0)
+            goto out;          /* error: do not guess past it */
         if (set_current(&c, ids[i]) == 0) {
             *out_id = ids[i];
             rc = 0;
@@ -572,12 +614,15 @@ int pkos_gen_latest_valid(const char *state_dir, const struct pkos_catalog *cat,
         return -1;
     }
     int rc = 1;
-    for (size_t i = n; i-- > 0;)
-        if (valid_gen(&c, ids[i], cat) == 0) {
+    for (size_t i = n; i-- > 0;) {
+        int v = valid_gen(&c, ids[i], cat);
+        if (v == 1)
+            continue;
+        if (v == 0)
             *out_id = ids[i];
-            rc = 0;
-            break;
-        }
+        rc = v;
+        break;
+    }
     if (rc == 1)
         fail(&c, "유효한 세대가 없습니다");
     free(ids);

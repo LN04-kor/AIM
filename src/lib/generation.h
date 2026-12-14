@@ -16,8 +16,12 @@
  * Mutating calls (commit, switch, rollback) hold an exclusive flock on
  * state_dir, so concurrent writers are serialized.
  *
- * Return convention: 0 = success, 1 = nothing there (no current generation,
- * no valid generation), -1 = error with a message in err. On error output
+ * Return convention: 0 = success; 1 = nothing usable there (no current link,
+ * no valid generation, or for read/valid: the generation exists but is
+ * invalid); -1 = error with a message in err (I/O error, missing generation,
+ * id 0). "Invalid" is a property of the stored data and is skipped by
+ * searches; an error is never treated as invalid, so a transient I/O error
+ * cannot make rollback or the boot fallback silently pick an older generation. On error output
  * parameters are untouched and the current generation is unchanged, with one
  * exception: if fsync of state_dir fails after `current` was replaced (the last
  * step of commit, switch and rollback), the new link is already visible and
@@ -31,12 +35,15 @@
 
 int pkos_gen_current(const char *state_dir, unsigned *out_id, char *err, size_t errlen);
 
-/* Reads generation `id`: fails on malformed files and unknown features (it does
- * not run the dependency check; see pkos_gen_valid). */
+/* Reads generation `id`. 1 if it exists but is invalid: malformed file, unknown
+ * feature, oversized, not a regular file, missing features file, or the entry
+ * is not a directory (the dependency check is not run; see pkos_gen_valid).
+ * -1 for id 0, a generation that does not exist, or I/O errors. */
 int pkos_gen_read(const char *state_dir, unsigned id, const struct pkos_catalog *,
                   pkos_set *out, char *err, size_t errlen);
 
-/* 0 if generation `id` is valid for the catalog, -1 otherwise (reason in err). */
+/* 0 if generation `id` is valid for the catalog (pkos_gen_read succeeds and
+ * pkos_graph_check accepts the set), 1 if invalid, -1 on error (reason in err). */
 int pkos_gen_valid(const char *state_dir, unsigned id, const struct pkos_catalog *,
                    char *err, size_t errlen);
 
@@ -45,11 +52,15 @@ int pkos_gen_valid(const char *state_dir, unsigned id, const struct pkos_catalog
 int pkos_gen_commit(const char *state_dir, const struct pkos_catalog *, pkos_set features,
                     unsigned *out_id, char *err, size_t errlen);
 
-/* Makes existing generation `id` current (the generation must have a features file). */
-int pkos_gen_switch(const char *state_dir, unsigned id, char *err, size_t errlen);
+/* Makes generation `id` current. Refused (-1) unless it is valid for the
+ * catalog: current never points at a generation boot would reject. */
+int pkos_gen_switch(const char *state_dir, unsigned id, const struct pkos_catalog *,
+                    char *err, size_t errlen);
 
-/* Switches to the largest valid generation below the current one. Returns 1
- * (with the user-facing message "되돌릴 이전 세대가 없습니다") if there is none. */
+/* Switches to the largest valid generation below the current one, skipping
+ * invalid ones. Returns 1 (with the user-facing message "되돌릴 이전 세대가
+ * 없습니다") if there is none; -1 if there is no readable current generation or
+ * an error occurs while judging a candidate (no older generation is tried). */
 int pkos_gen_rollback(const char *state_dir, const struct pkos_catalog *, unsigned *out_id,
                       char *err, size_t errlen);
 
@@ -57,7 +68,8 @@ int pkos_gen_rollback(const char *state_dir, const struct pkos_catalog *, unsign
  * there are more than `max` (never a silently truncated list). */
 int pkos_gen_list(const char *state_dir, unsigned *ids, int max, char *err, size_t errlen);
 
-/* Largest valid generation. Returns 1 if there is none. */
+/* Largest valid generation, skipping invalid ones. Returns 1 if there is none,
+ * -1 if an error occurs before a valid one is found. */
 int pkos_gen_latest_valid(const char *state_dir, const struct pkos_catalog *, unsigned *out_id,
                           char *err, size_t errlen);
 
