@@ -23,9 +23,23 @@ int pkos_graph_check(const struct pkos_catalog *, pkos_set enabled, char *err, s
 
 pkos_set pkos_graph_components(const struct pkos_catalog *, pkos_set features);
 
-/* Topological start order of `comps` (providers inside the set first; ready
- * components taken in name order). Returns the count, or -1 on a cycle or when
- * max is too small. Requirements whose provider is outside the set are ignored. */
-int pkos_graph_start_order(const struct pkos_catalog *, pkos_set comps, int *order, int max);
+/* Level-based start order of `comps`.
+ *
+ * level(i) = 0 if none of i's providers is in `comps`, otherwise
+ *            1 + max(level(p)) over i's providers p in `comps` (longest path).
+ * order[] lists the components sorted by (level, name in byte order); level[k]
+ * is the level of order[k] (level may be NULL). Components of the same level do
+ * not depend on each other and may be started in parallel. Stop in reverse
+ * order (highest level first).
+ *
+ * Contract:
+ * - The order only guarantees that a provider is started (registered with the
+ *   broker) before its dependents; it does not wait for the provider to be ready.
+ * - Providers outside `comps` are assumed to be running already and are ignored;
+ *   checking that they really are is the caller's job (pkos_graph_check).
+ *
+ * Returns the number of components, or -1 on a dependency cycle, when max is
+ * smaller than the set, or when the set has bits beyond the catalog. */
+int pkos_graph_start_order(const struct pkos_catalog *, pkos_set comps, int *order, int *level, int max);
 
 #endif

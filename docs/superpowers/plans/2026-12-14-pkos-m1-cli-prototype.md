@@ -184,8 +184,12 @@ int pkos_graph_remove(const struct pkos_catalog *, pkos_set enabled, const char 
        오류: 알 수 없음, 비활성, 요청 기능이나 영향받는 기능 중 locked가 있음 */
 int pkos_graph_check(const struct pkos_catalog *, pkos_set enabled, char *err, size_t errlen);
 pkos_set pkos_graph_components(const struct pkos_catalog *, pkos_set features);
-int pkos_graph_start_order(const struct pkos_catalog *, pkos_set comps, int *order, int max);
-    /* 제공자가 먼저 오는 위상 순서, 같은 단계에서는 이름순. 반환값은 개수. 순환이면 -1 */
+int pkos_graph_start_order(const struct pkos_catalog *, pkos_set comps, int *order, int *level, int max);
+    /* 단계식(사용자 결정, 2026-12-14). level(i) = 집합 안 제공자가 없으면 0, 있으면
+       1 + 제공자 level의 최댓값(최장 경로). order는 (level, 이름) 순. level은 NULL 가능.
+       같은 level은 병렬 시작 가능, 정지는 order의 역순. 등록 순서만 보장하고 준비 완료는
+       보장하지 않음. 집합 밖 제공자는 실행 중으로 간주(확인은 pkos_graph_check 책임).
+       반환값은 개수, 순환·max 부족·범위 밖 비트면 -1 */
 ```
 - graph 함수의 err 문자열은 CLI가 그대로 출력하므로 한국어로 쓴다.
   - 잠긴 기능: `'<이름>' 기능은 잠겨 있어 제거할 수 없습니다`
@@ -212,7 +216,8 @@ int pkos_graph_start_order(const struct pkos_catalog *, pkos_set comps, int *ord
   - `test_remove_locked`: `core` 제거 → -1, err에 `잠겨 있어` 포함
   - `test_add_closure`: `{core}`에서 `diagnostics` 추가 → `out_added == {logging, time}`
   - `test_check_unsatisfied`: `{core, time}` → `pkos_graph_check` -1
-  - `test_start_order`: 전체 부품 → 순서가 `logd, clockd, probe`
+  - `test_start_order`: 전체 부품 → 순서가 `logd, clockd, probe`, level `0, 1, 2`
+  - 단계식 고정 테스트: `a, c | b` 반례(탐욕식과 구별), 최장 경로 다이아몬드, 무작위 의존 그래프 500개에 대한 성질 검사
   - `test_catalog_rejects_duplicate_provider`: 임시 디렉터리에 두 부품이 같은 iface를 제공하도록 만들고 load → -1
   - `test_catalog_rejects_orphan_component`: 어떤 feature에도 속하지 않은 부품 → -1
 - [ ] **Step 2: 실패 확인** — Run: `make test-unit` / Expected: 링크 실패
@@ -429,8 +434,10 @@ enum pkos_comp_state { PKOS_STOPPED, PKOS_RUNNING, PKOS_FAILED };
 struct pkos_supervisor;
 struct pkos_supervisor *pkos_sup_new(const struct pkos_catalog *, const char *root, int sandbox, int broker_ctl);
 int  pkos_sup_reconcile(struct pkos_supervisor *, pkos_set target_features);
-    /* 대상에 없는 부품은 역순으로 정지(SIGTERM, 2초 후 SIGKILL) 후 UNREGISTER.
-       새 부품은 start_order대로: socketpair 생성 → REGISTER(broker 쪽 끝) → spawn(부품 쪽 끝) */
+    /* 대상에 없는 부품은 start_order(정지 대상 집합)의 역순으로 정지(SIGTERM, 2초 후 SIGKILL)
+       후 UNREGISTER. 새 부품은 start_order의 level 단위로: 같은 level 안에서는 순서대로
+       socketpair 생성 → REGISTER(broker 쪽 끝) → spawn(부품 쪽 끝). 1단계 구현은 level 안에서도
+       순차로 띄워도 되지만, level 경계를 넘어 섞으면 안 된다 */
 void pkos_sup_on_child_exit(struct pkos_supervisor *, pid_t, int status);
     /* 대상 집합에 있는 부품이면 재시작. 10초 창 안에서 3회를 넘기면 FAILED로 표시하고
        "pkos-init: <name> failed" 로그 */

@@ -514,44 +514,177 @@ static void test_components(void)
 
 static void test_start_order(void)
 {
-    int order[8];
+    int order[8], level[8];
     load_fixture();
-    CHECK_EQ(pkos_graph_start_order(cat, cset("clockd", "logd", "probe", NULL), order, 8), 3);
-    CHECK_EQ(order[0], ci("logd"));
-    CHECK_EQ(order[1], ci("clockd"));
-    CHECK_EQ(order[2], ci("probe"));
+    CHECK_EQ(pkos_graph_start_order(cat, cset("clockd", "logd", "probe", NULL), order, level, 8), 3);
+    CHECK_EQ(order[0], ci("logd"));   CHECK_EQ(level[0], 0);
+    CHECK_EQ(order[1], ci("clockd")); CHECK_EQ(level[1], 1);
+    CHECK_EQ(order[2], ci("probe"));  CHECK_EQ(level[2], 2);
+}
+
+static void test_start_order_levels_not_greedy(void)
+{
+    /* a, c have no dependencies; b needs a. Levels give a, c | b.
+     * (A greedy "smallest ready name" order would give a, b, c.) */
+    int order[8], level[8];
+    new_tmp_catalog();
+    comp("a", "pa@1", "");
+    comp("b", "", "pa@1");
+    comp("c", "", "");
+    feat("f", "a b c", 0);
+    CHECK_EQ(load_tmp(), 0);
+    CHECK_EQ(pkos_graph_start_order(cat, cset("a", "b", "c", NULL), order, level, 8), 3);
+    CHECK_EQ(order[0], ci("a")); CHECK_EQ(level[0], 0);
+    CHECK_EQ(order[1], ci("c")); CHECK_EQ(level[1], 0);
+    CHECK_EQ(order[2], ci("b")); CHECK_EQ(level[2], 1);
+}
+
+static void test_start_order_longest_path(void)
+{
+    /* t needs r directly and through m: its level is 2 (longest path), not 1. */
+    int order[8], level[8];
+    new_tmp_catalog();
+    comp("r", "x@1", "");
+    comp("m", "y@1", "x@1");
+    comp("t", "", "x@1 y@1");
+    comp("s", "", "");
+    feat("f", "m r s t", 0);
+    CHECK_EQ(load_tmp(), 0);
+    CHECK_EQ(pkos_graph_start_order(cat, cset("m", "r", "s", "t", NULL), order, level, 8), 4);
+    CHECK_EQ(order[0], ci("r")); CHECK_EQ(level[0], 0);
+    CHECK_EQ(order[1], ci("s")); CHECK_EQ(level[1], 0);
+    CHECK_EQ(order[2], ci("m")); CHECK_EQ(level[2], 1);
+    CHECK_EQ(order[3], ci("t")); CHECK_EQ(level[3], 2);
 }
 
 static void test_start_order_subset(void)
 {
-    int order[8];
+    /* logd is outside the set (assumed already running): clockd becomes level 0. */
+    int order[8], level[8];
     load_fixture();
-    CHECK_EQ(pkos_graph_start_order(cat, cset("probe", "clockd", NULL), order, 8), 2);
-    CHECK_EQ(order[0], ci("clockd"));
-    CHECK_EQ(order[1], ci("probe"));
+    CHECK_EQ(pkos_graph_start_order(cat, cset("probe", "clockd", NULL), order, level, 8), 2);
+    CHECK_EQ(order[0], ci("clockd")); CHECK_EQ(level[0], 0);
+    CHECK_EQ(order[1], ci("probe"));  CHECK_EQ(level[1], 1);
 }
 
 static void test_start_order_ties_by_name(void)
 {
-    /* Ready set is drained in name order: m and z are ready first, a waits for z. */
-    int order[8];
+    int order[8], level[8];
     new_tmp_catalog();
     comp("z", "p@1", "");
     comp("a", "", "p@1");
     comp("m", "", "");
     feat("f", "a m z", 0);
     CHECK_EQ(load_tmp(), 0);
-    CHECK_EQ(pkos_graph_start_order(cat, cset("a", "m", "z", NULL), order, 8), 3);
-    CHECK_EQ(order[0], ci("m"));
-    CHECK_EQ(order[1], ci("z"));
-    CHECK_EQ(order[2], ci("a"));
+    CHECK_EQ(pkos_graph_start_order(cat, cset("a", "m", "z", NULL), order, level, 8), 3);
+    CHECK_EQ(order[0], ci("m")); CHECK_EQ(level[0], 0);
+    CHECK_EQ(order[1], ci("z")); CHECK_EQ(level[1], 0);
+    CHECK_EQ(order[2], ci("a")); CHECK_EQ(level[2], 1);
+}
+
+static void test_start_order_level_optional(void)
+{
+    int order[8];
+    load_fixture();
+    CHECK_EQ(pkos_graph_start_order(cat, cset("clockd", "logd", "probe", NULL), order, NULL, 8), 3);
+    CHECK_EQ(order[2], ci("probe"));
+}
+
+static void test_start_order_empty_set(void)
+{
+    int order[1];
+    load_fixture();
+    CHECK_EQ(pkos_graph_start_order(cat, 0, order, NULL, 0), 0);
 }
 
 static void test_start_order_max_too_small(void)
 {
-    int order[2];
+    int order[2], level[2];
     load_fixture();
-    CHECK_EQ(pkos_graph_start_order(cat, cset("clockd", "logd", "probe", NULL), order, 2), -1);
+    CHECK_EQ(pkos_graph_start_order(cat, cset("clockd", "logd", "probe", NULL), order, level, 2), -1);
+}
+
+static void test_start_order_rejects_bits_outside_catalog(void)
+{
+    int order[64];
+    load_fixture();
+    CHECK_EQ(pkos_graph_start_order(cat, 1ULL << 10, order, NULL, 64), -1);
+}
+
+/* ---- property test over random dependency graphs ------------------------ */
+
+static unsigned rng_state = 12345;
+static unsigned rnd(unsigned n)
+{
+    rng_state = rng_state * 1103515245u + 12345u;
+    return (rng_state >> 16) % n;
+}
+
+/* Reference level: 0 without in-set providers, else 1 + max provider level. */
+static int ref_level(const int *prov, const int *nprov, int dep[][64], pkos_set set, int i, int *memo)
+{
+    if (memo[i] >= 0)
+        return memo[i];
+    int lv = 0;
+    for (int k = 0; k < nprov[i]; k++) {
+        int p = dep[i][k];
+        if (set & (1ULL << p)) {
+            int l = ref_level(prov, nprov, dep, set, p, memo) + 1;
+            if (l > lv)
+                lv = l;
+        }
+    }
+    return memo[i] = lv;
+}
+
+static void test_start_order_properties_random(void)
+{
+    static struct pkos_catalog rc;
+    int dep[64][64], nprov[64], memo[64], order[64], level[64], perm[64];
+
+    for (int iter = 0; iter < 500; iter++) {
+        int n = 1 + (int)rnd(24);
+        memset(&rc, 0, sizeof rc);
+        rc.n_comp = n;
+        /* Random topological rank, unrelated to the (name) index order. */
+        for (int i = 0; i < n; i++) perm[i] = i;
+        for (int i = n - 1; i > 0; i--) { int j = (int)rnd((unsigned)i + 1); int t = perm[i]; perm[i] = perm[j]; perm[j] = t; }
+        for (int i = 0; i < n; i++) {
+            snprintf(rc.comp[i].name, PKOS_NAME_MAX, "c%02d", i);
+            snprintf(rc.comp[i].provides[0], PKOS_NAME_MAX, "p%02d@1", i);
+            rc.comp[i].n_provides = 1;
+            nprov[i] = 0;
+        }
+        /* i may depend on j only if perm[j] < perm[i] (acyclic). */
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+                if (perm[j] < perm[i] && rnd(4) == 0 && rc.comp[i].n_requires < PKOS_LIST_MAX) {
+                    snprintf(rc.comp[i].requires[rc.comp[i].n_requires++], PKOS_NAME_MAX, "p%02d@1", j);
+                    dep[i][nprov[i]++] = j;
+                }
+        pkos_set set = 0;
+        for (int i = 0; i < n; i++)
+            if (rnd(3) != 0)
+                set |= 1ULL << i;
+
+        int cnt = pkos_graph_start_order(&rc, set, order, level, 64);
+        CHECK_EQ(cnt, __builtin_popcountll(set));
+        if (cnt != __builtin_popcountll(set))
+            return;
+        for (int i = 0; i < n; i++) memo[i] = -1;
+        pkos_set seen = 0;
+        for (int k = 0; k < cnt; k++) {
+            int i = order[k];
+            CHECK(set & (1ULL << i));
+            CHECK(!(seen & (1ULL << i)));
+            seen |= 1ULL << i;
+            CHECK_EQ(level[k], ref_level(NULL, nprov, dep, set, i, memo));
+            if (k > 0)  /* sorted by (level, name) */
+                CHECK(level[k - 1] < level[k] || (level[k - 1] == level[k] && order[k - 1] < order[k]));
+        }
+        if (check_failures)
+            return;
+    }
 }
 
 int main(void)
@@ -593,8 +726,14 @@ int main(void)
     RUN(test_components);
     RUN(test_start_order);
     RUN(test_start_order_subset);
+    RUN(test_start_order_levels_not_greedy);
+    RUN(test_start_order_longest_path);
     RUN(test_start_order_ties_by_name);
+    RUN(test_start_order_level_optional);
+    RUN(test_start_order_empty_set);
     RUN(test_start_order_max_too_small);
+    RUN(test_start_order_rejects_bits_outside_catalog);
+    RUN(test_start_order_properties_random);
     free(cat);
     return CHECK_DONE();
 }

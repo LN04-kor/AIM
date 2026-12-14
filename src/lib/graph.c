@@ -153,31 +153,41 @@ int pkos_graph_check(const struct pkos_catalog *c, pkos_set enabled, char *err, 
     return 0;
 }
 
-int pkos_graph_start_order(const struct pkos_catalog *c, pkos_set comps, int *order, int max)
+int pkos_graph_start_order(const struct pkos_catalog *c, pkos_set comps, int *order, int *level, int max)
 {
     if (!in_range(comps, c->n_comp) || __builtin_popcountll(comps) > max)
         return -1;
 
-    pkos_set placed = 0;
+    /* Peel the set in layers: a component joins the current layer once all of
+     * its in-set providers sit in earlier layers. This yields the longest-path
+     * level; each layer is emitted in index (= name) order. */
+    pkos_set remaining = comps;
     int count = 0;
-    while (placed != comps) {
-        int pick = -1;
-        for (int i = 0; i < c->n_comp && pick < 0; i++) {
-            if (!(comps & BIT(i)) || (placed & BIT(i)))
+    for (int lv = 0; remaining; lv++) {
+        pkos_set layer = 0;
+        for (int i = 0; i < c->n_comp; i++) {
+            if (!(remaining & BIT(i)))
                 continue;
             int ready = 1;
             for (int r = 0; r < c->comp[i].n_requires && ready; r++) {
                 int p = pkos_catalog_provider(c, c->comp[i].requires[r]);
-                if (p >= 0 && (comps & BIT(p)) && !(placed & BIT(p)))
-                    ready = 0;
+                if (p >= 0 && (remaining & BIT(p)))
+                    ready = 0;   /* provider not placed in an earlier layer (or itself) */
             }
             if (ready)
-                pick = i;
+                layer |= BIT(i);
         }
-        if (pick < 0)
+        if (!layer)
             return -1;   /* cycle */
-        order[count++] = pick;
-        placed |= BIT(pick);
+        for (int i = 0; i < c->n_comp; i++) {
+            if (!(layer & BIT(i)))
+                continue;
+            order[count] = i;
+            if (level)
+                level[count] = lv;
+            count++;
+        }
+        remaining &= ~layer;
     }
     return count;
 }

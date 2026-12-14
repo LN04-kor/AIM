@@ -120,7 +120,7 @@ static int validate(const struct pkos_catalog *c, char *err, size_t errlen)
 
     int order[PKOS_CATALOG_MAX];
     pkos_set all = c->n_comp == 64 ? ~0ULL : (1ULL << c->n_comp) - 1;
-    if (pkos_graph_start_order(c, all, order, PKOS_CATALOG_MAX) < 0)
+    if (pkos_graph_start_order(c, all, order, NULL, PKOS_CATALOG_MAX) < 0)
         return fail(err, errlen, "dependency cycle between components");
     return 0;
 }
