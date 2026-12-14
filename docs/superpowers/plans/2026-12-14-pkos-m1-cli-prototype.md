@@ -231,35 +231,48 @@ int pkos_graph_start_order(const struct pkos_catalog *, pkos_set comps, int *ord
 
 **Files:**
 - Create: `src/lib/generation.{h,c}`, `tests/unit/test_generation.c`
+- Modify: `Makefile`(`LDFLAGS_test_generation := -Wl,--wrap=write,--wrap=fsync,--wrap=renameat,--wrap=readdir`)
 
 **Interfaces:**
-- Consumes: `struct pkos_catalog`, `pkos_set`, `pkos_catalog_feat_index`
-- Produces:
+- Consumes: `struct pkos_catalog`, `pkos_set`, `pkos_catalog_feat_index`, `pkos_graph_check`
+- Produces (반환 규약: 0 성공, 1 "없음", -1 오류 + err. 오류 시 출력 인자는 건드리지 않고 current도 바뀌지 않는다. 단 하나의 예외는 아래 "fsync 예외"):
 ```c
-int pkos_gen_current(const char *state_dir, unsigned *out_id);   /* 없으면 -1 */
+#define PKOS_GEN_FILE_MAX 8192
+int pkos_gen_current(const char *state_dir, unsigned *out_id, char *err, size_t errlen);
+    /* current 링크가 없으면 1. 링크가 아니거나, 대상이 "generations/<정규 id>"가 아니거나, 대상 디렉터리가 없으면 -1 */
 int pkos_gen_read(const char *state_dir, unsigned id, const struct pkos_catalog *, pkos_set *out,
-                  char *err, size_t errlen);   /* 카탈로그에 없는 기능이 있으면 -1 */
-int pkos_gen_commit(const char *state_dir, const struct pkos_catalog *, pkos_set features, unsigned *out_id);
-int pkos_gen_switch(const char *state_dir, unsigned id);
-int pkos_gen_rollback(const char *state_dir, unsigned *out_id);
-    /* current보다 작은 id 중 가장 큰 유효 세대로 전환. 없으면 -1 */
-int pkos_gen_list(const char *state_dir, unsigned *ids, int max);  /* 오름차순 */
-int pkos_gen_latest_valid(const char *state_dir, const struct pkos_catalog *, unsigned *out_id);
+                  char *err, size_t errlen);   /* 형식 오류, 카탈로그에 없는 기능이면 -1 (의존성 검사는 안 함) */
+int pkos_gen_valid(const char *state_dir, unsigned id, const struct pkos_catalog *, char *err, size_t errlen);
+    /* read 성공 + pkos_graph_check 통과면 0 */
+int pkos_gen_commit(const char *state_dir, const struct pkos_catalog *, pkos_set features, unsigned *out_id,
+                    char *err, size_t errlen);  /* features가 pkos_graph_check를 통과해야 한다 */
+int pkos_gen_switch(const char *state_dir, unsigned id, char *err, size_t errlen);
+int pkos_gen_rollback(const char *state_dir, const struct pkos_catalog *, unsigned *out_id, char *err, size_t errlen);
+    /* current보다 작은 id 중 가장 큰 "유효" 세대로 전환. 없으면 1과 "되돌릴 이전 세대가 없습니다". current가 없거나 깨졌으면 -1 */
+int pkos_gen_list(const char *state_dir, unsigned *ids, int max, char *err, size_t errlen);
+    /* 오름차순 개수. max보다 많으면 -1(잘린 목록을 돌려주지 않는다) */
+int pkos_gen_latest_valid(const char *state_dir, const struct pkos_catalog *, unsigned *out_id, char *err, size_t errlen);
+    /* 유효 세대가 없으면 1 */
 ```
 - 디스크 형식:
-  - 세대 파일: `state_dir/generations/<id>/features`. 기능 이름을 한 줄에 하나씩, 이름순으로 적는다.
-  - 활성 세대: `state_dir/current`. `generations/<id>`를 가리키는 상대 경로 심볼릭 링크다.
-- 커밋 순서: 새 id(최댓값 + 1)로 `generations/<id>.tmp`에 쓰고 fsync → 디렉터리 이름을 `<id>`로 변경 → `current.tmp` 심볼릭 링크 생성 → `rename("current.tmp","current")` → 상위 디렉터리 fsync. `.tmp`로 끝나는 디렉터리는 `pkos_gen_list`에서 무시한다.
+  - 세대 파일: `state_dir/generations/<id>/features`. 기능 이름을 한 줄에 하나씩, 바이트 오름차순, 각 줄은 `\n`으로 끝난다(빈 집합은 빈 파일). 중복·역순·빈 줄·CR·마지막 줄바꿈 누락·8192바이트 초과·정규 파일이 아닌 것은 형식 오류다.
+  - `<id>`: 1..4294967295 십진수, 앞자리 0 금지. 그 밖의 이름(`7.tmp`, `007`, `abc`)은 무시한다.
+  - 활성 세대: `state_dir/current`. 정확히 `generations/<id>`를 가리키는 상대 경로 심볼릭 링크다.
+- 파일 시스템 접근은 state_dir fd 기준 `*at` 호출만 쓴다(경로 이어붙이기 없음). commit/switch/rollback은 state_dir에 배타 flock을 잡아 쓰기를 직렬화한다.
+- 커밋 순서: flock → `generations/` 없으면 생성 + state_dir fsync → id = 최댓값 + 1(최댓값이 4294967295면 overflow 오류) → 남은 `<id>.tmp` 정리 → `<id>.tmp/features`를 O_EXCL로 만들어 부분 쓰기·EINTR을 처리하며 전부 쓰기 → 파일 fsync, close 확인, tmp 디렉터리 fsync → `rename(<id>.tmp, <id>)` → `generations/` fsync → `current.tmp` 심볼릭 링크 → `rename(current.tmp, current)` → state_dir fsync. 링크 교체 전에 실패하면 만든 세대 디렉터리를 지운다.
+- **fsync 예외:** `current` 교체 뒤 state_dir fsync가 실패하면 링크는 이미 바뀌어 되돌릴 수 없다. 이때는 -1("fsync: ...")을 돌려주되 새 세대를 지우지 않는다. 호출자는 오류 후 `pkos_gen_current`를 다시 읽는다.
 
-- [ ] **Step 1: 실패하는 테스트 작성** — `tests/unit/test_generation.c` (임시 디렉터리 + catalog-basic)
-  - `test_commit_and_read`: commit `{core,logging}` → id 1, `pkos_gen_current`가 1, read 결과가 같은 집합
-  - `test_rollback`: commit 1, commit 2 → rollback → current 1. 다시 rollback → -1, current는 1 유지
-  - `test_tmp_ignored`: `generations/7.tmp/` 디렉터리를 만들어 둔 상태 → list에 7 없음, 다음 commit의 id는 2(기존 1만 있을 때)
-  - `test_unknown_feature_rejected`: `generations/2/features`에 `bogus`를 직접 쓰고 current를 2로 → read -1, `pkos_gen_latest_valid`는 1
-  - `test_failed_commit_keeps_current`: state_dir/generations를 읽기 전용(0500)으로 만든 뒤 commit → -1, current 변화 없음(root로 실행 중이면 이 테스트는 건너뛰고 SKIP을 출력)
-- [ ] **Step 2: 실패 확인** — `make test-unit` / Expected: 링크 실패
-- [ ] **Step 3: 구현** — 위 커밋 순서를 그대로 따른다.
-- [ ] **Step 4: 통과 확인** — `make test-unit` / Expected: PASS
+- [x] **Step 1: 실패하는 테스트 작성** — `tests/unit/test_generation.c` (임시 디렉터리 + catalog-basic, 41개)
+  - 기본: commit/read와 파일 바이트 정확성, 빈 집합, current 없음 → 1, 상대 링크, 범위 밖 비트·의존성 불충족 commit 거부, 임시 파일 잔존 없음
+  - rollback: 가장 가까운 이전 유효 세대, 무효·불충족 세대 건너뛰기, 없으면 1 + 정확한 메시지 + current 유지, current 없음/깨짐 → -1
+  - list: 비정규 이름 무시, 숫자 정렬, max 초과 -1, 300개 세대(고정 버퍼 의존 없음), id overflow, 남은 `.tmp` 교체
+  - 엄격한 읽기: 알 수 없음·역순·중복·빈 줄·마지막 줄바꿈·CR·공백·대문자·8192/8193 경계·FIFO(alarm)·없는 세대
+  - current 엄격성: 정규 파일, 숫자 아님, 앞자리 0, `../`, 절대 경로, 같은 길이 다른 디렉터리, 끊긴 링크, 긴 대상
+  - 장애 주입: 1바이트 부분 쓰기 성공, write EIO, fsync 단계별 1..3, 마지막 fsync 예외(commit/switch/rollback), 디렉터리·링크 rename 실패, readdir EIO
+  - 경로·동시성: 700바이트 state 경로, PATH_MAX 초과, 8 프로세스 × 10 동시 commit → 1..80 모두 유효
+- [x] **Step 2: 실패 확인** — `make test-unit` / Expected: 링크 실패
+- [x] **Step 3: 구현** — 위 커밋 순서를 그대로 따른다.
+- [x] **Step 4: 통과 확인** — `make test-unit` / Expected: PASS. 변이 검사로 테스트가 실제 결함을 잡는지 확인.
 - [ ] **Step 5: Commit** — `git commit -m "Add generation store with atomic switch and rollback"`
 
 ---
@@ -448,7 +461,7 @@ int  pkos_sup_status(const struct pkos_supervisor *, char *buf, size_t len);
   - PID 1이면 `/proc`, `/sys`, `/sys/fs/cgroup`(cgroup2), `/dev`(devtmpfs), `/run`(tmpfs)을 마운트한다.
   - 부팅 순서:
     1. 카탈로그를 로드한다.
-    2. 현재 세대를 결정한다. 현재 세대가 없으면 `default-features`로 세대 1을 커밋한다. 현재 세대가 유효하지 않으면 `pkos_gen_latest_valid`로 전환하고 `pkos-init: generation <n> invalid, using <m>`을 로그로 남긴다.
+    2. 현재 세대를 결정한다. `pkos_gen_current`가 1(없음)이고 세대도 하나도 없으면 `default-features`로 세대 1을 커밋한다. current가 깨졌거나(-1) `pkos_gen_valid`가 실패하면 `pkos_gen_latest_valid`로 고른 세대로 `pkos_gen_switch`하고 `pkos-init: generation <n> invalid, using <m>`을 로그로 남긴다(current가 깨져 n을 알 수 없으면 `pkos-init: current generation unreadable, using <m>`). 유효 세대가 하나도 없으면 `default-features`로 새 세대를 커밋한다.
     3. `pkos-broker`를 fd 3에 socketpair를 연결해 시작한다. broker는 샌드박스에 넣지 않는다.
     4. 재조정을 실행한다.
     5. `ROOT/run/pkos/init.sock`(SOCK_SEQPACKET)을 연다.
@@ -465,7 +478,7 @@ int  pkos_sup_status(const struct pkos_supervisor *, char *buf, size_t len);
 - [ ] **Step 1: 실패하는 테스트 작성** — `tests/integration/test_host.py` (unittest, subprocess, select. 출력 대기 헬퍼의 기본 타임아웃은 10초)
   - `test_boot_default`: init 시작 → `pkos-init: ready generation 1`, `logd: [clockd] clockd started`, `probe: time.now@1 OK`, `probe: log.write@1 DENIED 1` 출력 확인
   - `test_status`: 제어 소켓에 STATUS를 보냄 → `logd running`, `clockd running`, `probe running`. 소켓 클라이언트는 Python `socket.AF_UNIX, SOCK_SEQPACKET`으로 와이어 형식을 직접 작성한다.
-  - `test_reconcile_new_generation`: 세대 2를 `{core, logging}`으로 직접 커밋하는 헬퍼(파일 쓰기 + 심볼릭 링크)를 쓴 뒤 RECONCILE → STATUS에서 `clockd stopped`, `probe stopped`
+  - `test_reconcile_new_generation`: 세대 2를 `{core, logging}`으로 직접 커밋하는 헬퍼(정규 형식 `core\nlogging\n` 파일 쓰기 + 심볼릭 링크)를 쓴 뒤 RECONCILE → STATUS에서 `clockd stopped`, `probe stopped`
   - `test_invalid_generation_fallback` (Review Focus 3번): 세대 2 파일에 `bogus`를 쓰고 current를 2로 바꾼 뒤 init 시작 → `generation 2 invalid, using 1`
   - `test_crash_loop_marked_failed` (Review Focus 4번): `tests/fixtures/catalog-crash`(부품 `ghost`의 exec가 존재하지 않음, 기능 `ghost`가 기본 활성) → 12초 안에 `pkos-init: ghost failed`. 이후 STATUS 응답에 `ghost failed`가 있고 init 프로세스는 살아 있음
   - `test_clean_shutdown`: SIGTERM → 5초 안에 종료 코드 0, 부품 프로세스가 남지 않음(`/proc`에서 pid 확인)
@@ -499,6 +512,7 @@ int  pkos_sup_status(const struct pkos_supervisor *, char *buf, size_t len);
   - `pkos status` → `세대: <n>`, 이어서 `기능: a, b, ...`, 이어서 init STATUS 응답을 그대로 출력한다.
   - init 소켓에 연결할 수 없으면 `경고: init에 연결할 수 없어 다음 부팅 때 적용됩니다`를 출력한다(종료 코드 0).
   - graph 오류는 `오류: <graph err>`를 출력하고 종료 코드 1로 끝낸다.
+  - generation API가 -1을 돌려주면 `오류: <err>`를 출력하고 종료 코드 1로 끝낸다. commit/rollback 오류 뒤에는 `pkos_gen_current`를 다시 읽어, 세대가 바뀌었으면(fsync 예외) `경고: 세대 <n>이(가) 적용되었지만 디스크 기록이 확인되지 않았습니다`도 출력한다.
   - 잘못된 사용법이면 사용법을 출력하고 종료 코드 2로 끝낸다.
 
 - [ ] **Step 1: 실패하는 테스트 추가** — `test_host.py` (init을 띄운 상태에서 CLI를 subprocess로 실행)

@@ -1,0 +1,586 @@
+/* SPDX-License-Identifier: MIT */
+#include "generation.h"
+#include "graph.h"
+#include "util.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define GEN_DIR "generations"
+#define CUR_LINK "current"
+#define CUR_TMP "current.tmp"
+#define ID_MAX 4294967295UL
+
+struct ctx {
+    int statefd;
+    const char *shown;            /* state_dir, shortened, for messages only */
+    char shortbuf[PKOS_SHORT_PATH + 1];
+    char *err;
+    size_t errlen;
+};
+
+static int fail(struct ctx *c, const char *fmt, ...)
+{
+    if (c->err && c->errlen) {
+        char msg[512];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(msg, sizeof msg, fmt, ap);
+        va_end(ap);
+        snprintf(c->err, c->errlen, "%s: %s", c->shown, msg);
+    }
+    return -1;
+}
+
+/* Opens state_dir; with `lock`, takes an exclusive flock that serializes writers. */
+static int ctx_open(struct ctx *c, const char *state_dir, int lock, char *err, size_t errlen)
+{
+    c->err = err;
+    c->errlen = errlen;
+    c->shown = pkos_short_path(state_dir, c->shortbuf, sizeof c->shortbuf);
+    c->statefd = open(state_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (c->statefd < 0)
+        return fail(c, "%s", strerror(errno));
+    if (lock) {
+        int r;
+        while ((r = flock(c->statefd, LOCK_EX)) < 0 && errno == EINTR)
+            ;
+        if (r < 0) {
+            int e = errno;
+            close(c->statefd);
+            return fail(c, "lock: %s", strerror(e));
+        }
+    }
+    return 0;
+}
+
+static void ctx_close(struct ctx *c)
+{
+    close(c->statefd);   /* also releases the flock */
+}
+
+/* Canonical id: 1..4294967295 in decimal, no sign, no leading zeros. */
+static int parse_id(const char *s, unsigned *out)
+{
+    unsigned long v = 0;
+    if (s[0] < '1' || s[0] > '9')
+        return -1;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9' || p - s >= 10)
+            return -1;
+        v = v * 10 + (unsigned long)(*p - '0');
+    }
+    if (v > ID_MAX)
+        return -1;
+    *out = (unsigned)v;
+    return 0;
+}
+
+static int cmp_uint(const void *a, const void *b)
+{
+    unsigned x = *(const unsigned *)a, y = *(const unsigned *)b;
+    return (x > y) - (x < y);
+}
+
+/* All canonical ids in generations/, ascending, in a malloc'ed array.
+ * A missing generations/ directory is an empty store. */
+static int collect_ids(struct ctx *c, unsigned **out, size_t *count)
+{
+    size_t n = 0, cap = 0;
+    unsigned *ids = NULL;
+    struct dirent *de;
+
+    int fd = openat(c->statefd, GEN_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            *out = NULL;
+            *count = 0;
+            return 0;
+        }
+        return fail(c, GEN_DIR ": %s", strerror(errno));
+    }
+    DIR *d = fdopendir(fd);
+    if (!d) {
+        int e = errno;
+        close(fd);
+        return fail(c, GEN_DIR ": %s", strerror(e));
+    }
+    for (;;) {
+        errno = 0;
+        de = readdir(d);
+        if (!de) {
+            if (errno != 0) {
+                int e = errno;
+                free(ids);
+                closedir(d);
+                return fail(c, GEN_DIR ": %s", strerror(e));
+            }
+            break;
+        }
+        unsigned id;
+        if (parse_id(de->d_name, &id) != 0)
+            continue;
+        if (n == cap) {
+            size_t ncap = cap ? cap * 2 : 64;
+            unsigned *t = realloc(ids, ncap * sizeof *ids);
+            if (!t) {
+                free(ids);
+                closedir(d);
+                return fail(c, "out of memory");
+            }
+            ids = t;
+            cap = ncap;
+        }
+        ids[n++] = id;
+    }
+    closedir(d);
+    if (n > 1)
+        qsort(ids, n, sizeof *ids, cmp_uint);
+    *out = ids;
+    *count = n;
+    return 0;
+}
+
+/* Opens generations/<id>/features as a regular file (no blocking on FIFOs). */
+static int open_features(struct ctx *c, unsigned id)
+{
+    char rel[64];
+    struct stat sb;
+    snprintf(rel, sizeof rel, GEN_DIR "/%u/features", id);
+    int fd = openat(c->statefd, rel, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0)
+        return fail(c, "generation %u: %s", id, strerror(errno));
+    if (fstat(fd, &sb) != 0) {
+        int e = errno;
+        close(fd);
+        return fail(c, "generation %u: %s", id, strerror(e));
+    }
+    if (!S_ISREG(sb.st_mode)) {
+        close(fd);
+        return fail(c, "generation %u: features is not a regular file", id);
+    }
+    return fd;
+}
+
+static int valid_feature_name(const char *s, size_t n)
+{
+    if (n == 0 || n > 63 || s[0] < 'a' || s[0] > 'z')
+        return 0;
+    for (size_t i = 1; i < n; i++)
+        if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '-'))
+            return 0;
+    return 1;
+}
+
+static int read_gen(struct ctx *c, unsigned id, const struct pkos_catalog *cat, pkos_set *out)
+{
+    static char buf[PKOS_GEN_FILE_MAX + 1];   /* not reentrant; the library is single-threaded */
+    size_t len = 0;
+    int fd = open_features(c, id);
+    if (fd < 0)
+        return -1;
+    for (;;) {
+        ssize_t r = read(fd, buf + len, sizeof buf - len);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            int e = errno;
+            close(fd);
+            return fail(c, "generation %u: %s", id, strerror(e));
+        }
+        if (r == 0)
+            break;
+        len += (size_t)r;
+        if (len == sizeof buf)
+            break;
+    }
+    close(fd);
+    if (len > PKOS_GEN_FILE_MAX)
+        return fail(c, "generation %u: file larger than %d bytes", id, PKOS_GEN_FILE_MAX);
+
+    pkos_set set = 0;
+    char prev[64] = "";
+    size_t pos = 0;
+    int line = 0;
+    while (pos < len) {
+        line++;
+        char *nl = memchr(buf + pos, '\n', len - pos);
+        if (!nl)
+            return fail(c, "generation %u: line %d: missing final newline", id, line);
+        size_t n = (size_t)(nl - (buf + pos));
+        const char *name = buf + pos;
+        if (!valid_feature_name(name, n))
+            return fail(c, "generation %u: line %d: invalid feature name", id, line);
+        char cur[64];
+        memcpy(cur, name, n);
+        cur[n] = '\0';
+        if (line > 1 && strcmp(prev, cur) >= 0)
+            return fail(c, "generation %u: line %d: '%s' not in ascending order or duplicated",
+                        id, line, cur);
+        int fi = pkos_catalog_feat_index(cat, cur);
+        if (fi < 0)
+            return fail(c, "generation %u: line %d: unknown feature '%s'", id, line, cur);
+        set |= 1ULL << fi;
+        memcpy(prev, cur, n + 1);
+        pos += n + 1;
+    }
+    *out = set;
+    return 0;
+}
+
+static int valid_gen(struct ctx *c, unsigned id, const struct pkos_catalog *cat)
+{
+    pkos_set set;
+    char why[256];
+    if (read_gen(c, id, cat, &set) != 0)
+        return -1;
+    if (pkos_graph_check(cat, set, why, sizeof why) != 0)
+        return fail(c, "generation %u: %s", id, why);
+    return 0;
+}
+
+static int read_current(struct ctx *c, unsigned *out)
+{
+    char target[64];
+    ssize_t n = readlinkat(c->statefd, CUR_LINK, target, sizeof target);
+    if (n < 0) {
+        if (errno == ENOENT)
+            return 1;
+        if (errno == EINVAL)
+            return fail(c, CUR_LINK " is not a symbolic link");
+        return fail(c, CUR_LINK ": %s", strerror(errno));
+    }
+    if ((size_t)n >= sizeof target)
+        return fail(c, CUR_LINK ": target too long");
+    target[n] = '\0';
+    unsigned id;
+    const char *prefix = GEN_DIR "/";
+    size_t pl = strlen(prefix);
+    if (strncmp(target, prefix, pl) != 0 || parse_id(target + pl, &id) != 0)
+        return fail(c, CUR_LINK ": unexpected target '%s'", target);
+    struct stat sb;
+    if (fstatat(c->statefd, target, &sb, AT_SYMLINK_NOFOLLOW) != 0)
+        return fail(c, CUR_LINK ": generation %u: %s", id, strerror(errno));
+    if (!S_ISDIR(sb.st_mode))
+        return fail(c, CUR_LINK ": generation %u is not a directory", id);
+    *out = id;
+    return 0;
+}
+
+static int write_all(int fd, const char *p, size_t n)
+{
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (w == 0) {
+            errno = EIO;
+            return -1;
+        }
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+/* Atomically points `current` at generations/<id> and makes it durable.
+ * -1: `current` unchanged. -2: `current` replaced, but the fsync that makes it
+ * durable failed (cannot be undone; the caller must not remove the target). */
+static int set_current(struct ctx *c, unsigned id)
+{
+    char target[64];
+    snprintf(target, sizeof target, GEN_DIR "/%u", id);
+    if (unlinkat(c->statefd, CUR_TMP, 0) != 0 && errno != ENOENT)
+        return fail(c, CUR_TMP ": %s", strerror(errno));
+    if (symlinkat(target, c->statefd, CUR_TMP) != 0)
+        return fail(c, CUR_TMP ": %s", strerror(errno));
+    if (renameat(c->statefd, CUR_TMP, c->statefd, CUR_LINK) != 0) {
+        int e = errno;
+        unlinkat(c->statefd, CUR_TMP, 0);
+        return fail(c, CUR_LINK ": %s", strerror(e));
+    }
+    if (fsync(c->statefd) != 0) {
+        fail(c, "fsync: %s", strerror(errno));
+        return -2;
+    }
+    return 0;
+}
+
+/* Removes generations/<name> holding at most a features file (best effort). */
+static void remove_gen_dir(int genfd, const char *name)
+{
+    char rel[64];
+    snprintf(rel, sizeof rel, "%s/features", name);
+    unlinkat(genfd, rel, 0);
+    unlinkat(genfd, name, AT_REMOVEDIR);
+}
+
+/* Creates generations/<id> with the canonical file for `set`. */
+static int write_gen(struct ctx *c, int genfd, unsigned id, const struct pkos_catalog *cat,
+                     pkos_set set)
+{
+    static char buf[PKOS_CATALOG_MAX * 64];
+    size_t len = 0;
+    char tmp[32], final[32];
+    snprintf(tmp, sizeof tmp, "%u.tmp", id);
+    snprintf(final, sizeof final, "%u", id);
+
+    /* Catalog features are sorted by name, so index order is canonical order. */
+    for (int i = 0; i < cat->n_feat; i++)
+        if (set & (1ULL << i)) {
+            size_t n = strlen(cat->feat[i].name);
+            memcpy(buf + len, cat->feat[i].name, n);
+            buf[len + n] = '\n';
+            len += n + 1;
+        }
+
+    /* A leftover from an interrupted commit holds at most a features file. */
+    remove_gen_dir(genfd, tmp);
+    if (mkdirat(genfd, tmp, 0755) != 0)
+        return fail(c, GEN_DIR "/%s: %s", tmp, strerror(errno));
+    int tmpfd = openat(genfd, tmp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (tmpfd < 0) {
+        int e = errno;
+        remove_gen_dir(genfd, tmp);
+        return fail(c, GEN_DIR "/%s: %s", tmp, strerror(e));
+    }
+    int fd = openat(tmpfd, "features", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    const char *step = "create";
+    int e = 0;
+    if (fd < 0) {
+        e = errno;
+    } else {
+        if (write_all(fd, buf, len) != 0) {
+            e = errno; step = "write";
+        } else if (fsync(fd) != 0) {
+            e = errno; step = "fsync";
+        }
+        if (close(fd) != 0 && e == 0) {
+            e = errno; step = "close";
+        }
+    }
+    if (e == 0 && fsync(tmpfd) != 0) {
+        e = errno; step = "fsync";
+    }
+    close(tmpfd);
+    if (e == 0 && renameat(genfd, tmp, genfd, final) != 0) {
+        e = errno; step = "rename";
+    }
+    if (e != 0) {
+        remove_gen_dir(genfd, tmp);
+        return fail(c, "generation %u: %s: %s", id, step, strerror(e));
+    }
+    if (fsync(genfd) != 0) {
+        e = errno;
+        remove_gen_dir(genfd, final);
+        return fail(c, "generation %u: fsync: %s", id, strerror(e));
+    }
+    return 0;
+}
+
+/* ---- public API ---------------------------------------------------------- */
+
+int pkos_gen_current(const char *state_dir, unsigned *out_id, char *err, size_t errlen)
+{
+    struct ctx c;
+    if (ctx_open(&c, state_dir, 0, err, errlen) != 0)
+        return -1;
+    int r = read_current(&c, out_id);
+    ctx_close(&c);
+    return r;
+}
+
+int pkos_gen_read(const char *state_dir, unsigned id, const struct pkos_catalog *cat,
+                  pkos_set *out, char *err, size_t errlen)
+{
+    struct ctx c;
+    if (ctx_open(&c, state_dir, 0, err, errlen) != 0)
+        return -1;
+    int r = read_gen(&c, id, cat, out);
+    ctx_close(&c);
+    return r;
+}
+
+int pkos_gen_valid(const char *state_dir, unsigned id, const struct pkos_catalog *cat,
+                   char *err, size_t errlen)
+{
+    struct ctx c;
+    if (ctx_open(&c, state_dir, 0, err, errlen) != 0)
+        return -1;
+    int r = valid_gen(&c, id, cat);
+    ctx_close(&c);
+    return r;
+}
+
+int pkos_gen_commit(const char *state_dir, const struct pkos_catalog *cat, pkos_set features,
+                    unsigned *out_id, char *err, size_t errlen)
+{
+    struct ctx c;
+    char why[256];
+    if (ctx_open(&c, state_dir, 1, err, errlen) != 0)
+        return -1;
+    int rc = -1;
+    /* Also rejects bits outside the catalog ("잘못된 기능 집합입니다"). */
+    if (pkos_graph_check(cat, features, why, sizeof why) != 0) {
+        fail(&c, "%s", why);
+        goto out;
+    }
+    if (mkdirat(c.statefd, GEN_DIR, 0755) == 0) {
+        if (fsync(c.statefd) != 0) {
+            fail(&c, "fsync: %s", strerror(errno));
+            goto out;
+        }
+    } else if (errno != EEXIST) {
+        fail(&c, GEN_DIR ": %s", strerror(errno));
+        goto out;
+    }
+
+    unsigned *ids;
+    size_t n;
+    if (collect_ids(&c, &ids, &n) != 0)
+        goto out;
+    unsigned last = n ? ids[n - 1] : 0;
+    free(ids);
+    if (last == ID_MAX) {
+        fail(&c, "generation id overflow");
+        goto out;
+    }
+    unsigned id = last + 1;
+
+    int genfd = openat(c.statefd, GEN_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (genfd < 0) {
+        fail(&c, GEN_DIR ": %s", strerror(errno));
+        goto out;
+    }
+    if (write_gen(&c, genfd, id, cat, features) != 0) {
+        close(genfd);
+        goto out;
+    }
+    int sr = set_current(&c, id);
+    if (sr == -2) {
+        close(genfd);
+        goto out;
+    }
+    if (sr != 0) {
+        /* Not current; do not leave a generation nobody asked to keep. */
+        char final[32];
+        snprintf(final, sizeof final, "%u", id);
+        remove_gen_dir(genfd, final);
+        fsync(genfd);
+        close(genfd);
+        goto out;
+    }
+    close(genfd);
+    *out_id = id;
+    rc = 0;
+out:
+    ctx_close(&c);
+    return rc;
+}
+
+int pkos_gen_switch(const char *state_dir, unsigned id, char *err, size_t errlen)
+{
+    struct ctx c;
+    if (ctx_open(&c, state_dir, 1, err, errlen) != 0)
+        return -1;
+    int rc = -1;
+    int fd = open_features(&c, id);
+    if (fd >= 0) {
+        close(fd);
+        rc = set_current(&c, id) == 0 ? 0 : -1;
+    }
+    ctx_close(&c);
+    return rc;
+}
+
+int pkos_gen_rollback(const char *state_dir, const struct pkos_catalog *cat, unsigned *out_id,
+                      char *err, size_t errlen)
+{
+    struct ctx c;
+    if (ctx_open(&c, state_dir, 1, err, errlen) != 0)
+        return -1;
+    int rc = -1;
+    unsigned cur, *ids = NULL;
+    size_t n;
+    int r = read_current(&c, &cur);
+    if (r == 1)
+        fail(&c, "현재 세대가 없습니다");
+    if (r != 0 || collect_ids(&c, &ids, &n) != 0)
+        goto out;
+    for (size_t i = n; i-- > 0;) {
+        if (ids[i] >= cur || valid_gen(&c, ids[i], cat) != 0)
+            continue;
+        if (set_current(&c, ids[i]) == 0) {
+            *out_id = ids[i];
+            rc = 0;
+        }
+        goto out;
+    }
+    if (err && errlen)
+        snprintf(err, errlen, "되돌릴 이전 세대가 없습니다");
+    rc = 1;
+out:
+    free(ids);
+    ctx_close(&c);
+    return rc;
+}
+
+int pkos_gen_list(const char *state_dir, unsigned *ids, int max, char *err, size_t errlen)
+{
+    struct ctx c;
+    unsigned *all;
+    size_t n;
+    if (ctx_open(&c, state_dir, 0, err, errlen) != 0)
+        return -1;
+    int rc = -1;
+    if (collect_ids(&c, &all, &n) == 0) {
+        if (max < 0 || n > (size_t)max) {
+            fail(&c, "more than %d generations", max);
+        } else {
+            if (n)
+                memcpy(ids, all, n * sizeof *all);
+            rc = (int)n;
+        }
+        free(all);
+    }
+    ctx_close(&c);
+    return rc;
+}
+
+int pkos_gen_latest_valid(const char *state_dir, const struct pkos_catalog *cat, unsigned *out_id,
+                          char *err, size_t errlen)
+{
+    struct ctx c;
+    unsigned *ids;
+    size_t n;
+    if (ctx_open(&c, state_dir, 0, err, errlen) != 0)
+        return -1;
+    if (collect_ids(&c, &ids, &n) != 0) {
+        ctx_close(&c);
+        return -1;
+    }
+    int rc = 1;
+    for (size_t i = n; i-- > 0;)
+        if (valid_gen(&c, ids[i], cat) == 0) {
+            *out_id = ids[i];
+            rc = 0;
+            break;
+        }
+    if (rc == 1)
+        fail(&c, "유효한 세대가 없습니다");
+    free(ids);
+    ctx_close(&c);
+    return rc;
+}
