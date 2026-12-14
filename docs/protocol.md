@@ -82,6 +82,8 @@
 | `STATUS_END` | 16 | 8 + (4 + 4) |
 | `RESULT` | 4096 | `TEXT`는 자유 텍스트다. 송신자는 넣을 수 있는 만큼만 넣고, **UTF-8 문자 경계에서 자른다**(`pkos_msg_put_text_fit`). 잘린 응답도 정상 메시지다 |
 
+이 규칙을 둔 배경과 설계 원칙은 설계 문서(`docs/superpowers/specs/2026-12-14-pkos-design.md`) §8.1에 있다.
+
 새 시스템 메시지를 추가할 때는 이 표에 상한을 적고, 단위 테스트(`test_system_messages_bounded`)에 최장 값으로 인코딩하는 경우를 넣는다.
 
 ## 5. 수신 규칙

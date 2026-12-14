@@ -324,7 +324,7 @@ int  pkos_msg_recv(int sock, struct pkos_msg *, int *fd_out);
 - **계획 대비 변경(사용자 보고 완료):**
   - recv 반환값을 4가지로 나눴다. broker는 2면 `DENIED{MALFORMED}`로 응답하고 계속, -1이나 1이면 부품을 정리한다.
   - 시스템 메시지(1~9)의 스키마(필수·허용 tag, 값 형식, fd 개수)를 codec이 encode·decode·send·recv 모두에서 검사한다. 응용 메시지(100~)는 구조만 검사한다.
-  - 중복 tag, tag 0, type 0, 예약 type 10~99는 잘못된 메시지다.
+  - 중복 tag, tag 0, type 0, 예약 type 12~99는 잘못된 메시지다.
   - `pkos_msg_get_text` 추가: 다른 부품이 보낸 텍스트를 터미널에 찍기 전에 검사한다.
 
 - [x] **Step 1: 실패하는 테스트 작성** — `tests/unit/test_proto.c`(28개: STATUS_ITEM/END 스키마, 시스템 메시지 크기 상한, `put_text_fit`, 64부품 STATUS 스트림 포함)
