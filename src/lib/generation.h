@@ -33,7 +33,10 @@
  * may not survive a crash. Callers re-read pkos_gen_current() after an error.
  *
  * A generation is valid for a catalog when its file is well formed, every
- * feature exists in the catalog and pkos_graph_check() accepts the set. */
+ * feature exists in the catalog and pkos_graph_check() accepts the running
+ * set: the stored set plus pkos_graph_required() (locked features and their
+ * dependencies always run, so an old generation that lacks a feature locked
+ * later is not invalid). Callers run `stored | required`. */
 
 #define PKOS_GEN_FILE_MAX 8192
 
@@ -56,8 +59,10 @@ int pkos_gen_read(const char *state_dir, unsigned id, const struct pkos_catalog 
 int pkos_gen_valid(const char *state_dir, unsigned id, const struct pkos_catalog *,
                    char *err, size_t errlen);
 
-/* Writes `features` as a new generation (largest existing id + 1) and makes it
- * current. The set must lie within the catalog and pass pkos_graph_check(). Durable: file, directories and the link are fsync'ed before return. */
+/* Writes `features | pkos_graph_required()` as a new generation (largest
+ * existing id + 1) and makes it current. The result must lie within the
+ * catalog and pass pkos_graph_check(). A leftover "<id>.tmp" that holds files
+ * other than a features file is not removed; the error names it. Durable: file, directories and the link are fsync'ed before return. */
 int pkos_gen_commit(const char *state_dir, const struct pkos_catalog *, pkos_set features,
                     unsigned *out_id, char *err, size_t errlen);
 

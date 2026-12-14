@@ -49,18 +49,11 @@ pkos_set pkos_graph_components(const struct pkos_catalog *c, pkos_set features)
     return comps;
 }
 
-int pkos_graph_add(const struct pkos_catalog *c, pkos_set enabled, const char *feature,
-                   pkos_set *out_new, pkos_set *out_added, char *err, size_t errlen)
+/* Smallest superset of `s` whose components' requirements are all provided
+ * by features in the set. -1 if some requirement has no provider at all. */
+static int close_deps(const struct pkos_catalog *c, pkos_set s, pkos_set *out, char *err, size_t errlen)
 {
-    if (!in_range(enabled, c->n_feat))
-        return fail(err, errlen, "잘못된 기능 집합입니다");
-    int f = pkos_catalog_feat_index(c, feature);
-    if (f < 0)
-        return fail(err, errlen, "알 수 없는 기능: %s", feature);
-    if (enabled & BIT(f))
-        return fail(err, errlen, "이미 활성화된 기능입니다: %s", feature);
-
-    pkos_set s = enabled | BIT(f), before;
+    pkos_set before;
     do {
         before = s;
         pkos_set comps = pkos_graph_components(c, s);
@@ -76,6 +69,33 @@ int pkos_graph_add(const struct pkos_catalog *c, pkos_set enabled, const char *f
             }
         }
     } while (s != before);
+    *out = s;
+    return 0;
+}
+
+int pkos_graph_required(const struct pkos_catalog *c, pkos_set *out, char *err, size_t errlen)
+{
+    pkos_set locked = 0;
+    for (int f = 0; f < c->n_feat; f++)
+        if (c->feat[f].locked)
+            locked |= BIT(f);
+    return close_deps(c, locked, out, err, errlen);
+}
+
+int pkos_graph_add(const struct pkos_catalog *c, pkos_set enabled, const char *feature,
+                   pkos_set *out_new, pkos_set *out_added, char *err, size_t errlen)
+{
+    if (!in_range(enabled, c->n_feat))
+        return fail(err, errlen, "잘못된 기능 집합입니다");
+    int f = pkos_catalog_feat_index(c, feature);
+    if (f < 0)
+        return fail(err, errlen, "알 수 없는 기능: %s", feature);
+    if (enabled & BIT(f))
+        return fail(err, errlen, "이미 활성화된 기능입니다: %s", feature);
+
+    pkos_set s;
+    if (close_deps(c, enabled | BIT(f), &s, err, errlen) != 0)
+        return -1;
 
     *out_new = s;
     *out_added = s & ~enabled & ~BIT(f);

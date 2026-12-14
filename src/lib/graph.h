@@ -23,6 +23,11 @@ int pkos_graph_check(const struct pkos_catalog *, pkos_set enabled, char *err, s
 
 pkos_set pkos_graph_components(const struct pkos_catalog *, pkos_set features);
 
+/* Features that always run: every locked feature plus everything they depend
+ * on (dependency closure). The catalog loader guarantees this succeeds; -1 with
+ * a reason if a requirement has no provider. *out is untouched on error. */
+int pkos_graph_required(const struct pkos_catalog *, pkos_set *out, char *err, size_t errlen);
+
 /* Level-based start order of `comps`.
  *
  * level(i) = 0 if none of i's providers is in `comps`, otherwise

@@ -798,6 +798,55 @@ static int ref_level(const int *prov, const int *nprov, int dep[][64], pkos_set 
     return memo[i] = lv;
 }
 
+static void test_required_fixture(void)
+{
+    pkos_set r = 0;
+    load_fixture();
+    CHECK_EQ(pkos_graph_required(cat, &r, err, sizeof err), 0);
+    CHECK_EQ(r, fset("core", NULL));
+}
+
+/* Locked features and everything they depend on are always part of the
+ * running set. */
+static void test_required_includes_dependencies_of_locked(void)
+{
+    pkos_set r = 0;
+    new_tmp_catalog();
+    comp("shell", "", "log@1");
+    comp("logd", "log@1", "");
+    comp("x", "", "");
+    feat("base", "shell", 1);
+    feat("logging", "logd", 0);
+    feat("extra", "x", 0);
+    CHECK_EQ(load_tmp(), 0);
+    CHECK_EQ(pkos_graph_required(cat, &r, err, sizeof err), 0);
+    CHECK_EQ(r, fset("base", "logging", NULL));
+    load_fixture();
+}
+
+static void test_catalog_rejects_unsatisfiable_locked(void)
+{
+    new_tmp_catalog();
+    comp("shell", "", "missing@1");
+    feat("base", "shell", 1);
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(strstr(err, "missing@1") != NULL);
+    CHECK(strstr(err, "locked") != NULL);
+    load_fixture();
+}
+
+static void test_required_error_leaves_output_untouched(void)
+{
+    pkos_set r = 0x55;
+    load_fixture();
+    cat->feat[pkos_catalog_feat_index(cat, "time")].locked = 1;
+    cat->comp[pkos_catalog_comp_index(cat, "logd")].n_provides = 0;   /* clockd's log.write@1 gone */
+    CHECK_EQ(pkos_graph_required(cat, &r, err, sizeof err), -1);
+    CHECK(strstr(err, "log.write@1") != NULL);
+    CHECK_EQ(r, 0x55);
+    load_fixture();
+}
+
 /* Catalogs reject cycles at load, but start_order is public: on a cycle found
  * after some layers were already placed, the outputs must stay untouched. */
 static void test_start_order_cycle_leaves_outputs_untouched(void)
@@ -921,6 +970,10 @@ int main(void)
     RUN(test_start_order_max_too_small);
     RUN(test_start_order_rejects_bits_outside_catalog);
     RUN(test_start_order_cycle_leaves_outputs_untouched);
+    RUN(test_required_fixture);
+    RUN(test_required_includes_dependencies_of_locked);
+    RUN(test_catalog_rejects_unsatisfiable_locked);
+    RUN(test_required_error_leaves_output_untouched);
     RUN(test_start_order_properties_random);
     free(cat);
     return CHECK_DONE();

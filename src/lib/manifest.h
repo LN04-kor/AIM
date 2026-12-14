@@ -22,7 +22,7 @@ struct pkos_manifest {
     int n_components; char components[PKOS_LIST_MAX][PKOS_NAME_MAX]; /* feature only */
     int n_ro_paths; char ro_paths[PKOS_LIST_MAX][PKOS_PATH_MAX];
     int net;                         /* 0/1, default 0 */
-    unsigned long long memory_max;   /* bytes, 0 = unlimited */
+    unsigned long long memory_max;   /* bytes; 0 = key omitted = unlimited (an explicit 0 is rejected) */
 };
 
 /* 0 on success, -1 on error; err receives "line N: <reason>". */

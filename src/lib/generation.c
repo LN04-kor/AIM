@@ -300,15 +300,18 @@ static int read_gen(struct ctx *c, unsigned id, const struct pkos_catalog *cat, 
     return 0;
 }
 
-/* 0 valid, 1 invalid (content or dependencies), -1 error. */
+/* 0 valid, 1 invalid (content or dependencies), -1 error. Dependencies are
+ * judged on the running set: the stored set plus pkos_graph_required(). */
 static int valid_gen(struct ctx *c, unsigned id, const struct pkos_catalog *cat)
 {
-    pkos_set set;
+    pkos_set set, required;
     char why[256];
     int r = read_gen(c, id, cat, &set);
     if (r != 0)
         return r;
-    if (pkos_graph_check(cat, set, why, sizeof why) != 0)
+    if (pkos_graph_required(cat, &required, why, sizeof why) != 0)
+        return fail(c, "catalog: %s", why);
+    if (pkos_graph_check(cat, set | required, why, sizeof why) != 0)
         return invalid(c, "generation %u: %s", id, why);
     return 0;
 }
@@ -437,8 +440,11 @@ static int write_gen(struct ctx *c, int genfd, unsigned id, const struct pkos_ca
 
     /* A leftover from an interrupted commit holds at most a features file. */
     remove_gen_dir(genfd, tmp);
-    if (mkdirat(genfd, tmp, 0755) != 0)
+    if (mkdirat(genfd, tmp, 0755) != 0) {
+        if (errno == EEXIST)
+            return fail(c, "leftover " GEN_DIR "/%s holds unexpected files; remove it", tmp);
         return fail(c, GEN_DIR "/%s: %s", tmp, strerror(errno));
+    }
     int tmpfd = openat(genfd, tmp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (tmpfd < 0) {
         int e = errno;
@@ -518,10 +524,17 @@ int pkos_gen_commit(const char *state_dir, const struct pkos_catalog *cat, pkos_
 {
     struct ctx c;
     char why[256];
+    pkos_set required;
     if (ctx_open(&c, state_dir, 1, err, errlen) != 0)
         return -1;
     int rc = -1;
-    /* Also rejects bits outside the catalog ("잘못된 기능 집합입니다"). */
+    if (pkos_graph_required(cat, &required, why, sizeof why) != 0) {
+        fail(&c, "catalog: %s", why);
+        goto out;
+    }
+    /* Locked features and their dependencies always run, so they are stored.
+     * The check also rejects bits outside the catalog ("잘못된 기능 집합입니다"). */
+    features |= required;
     if (pkos_graph_check(cat, features, why, sizeof why) != 0) {
         fail(&c, "%s", why);
         goto out;

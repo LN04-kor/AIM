@@ -132,7 +132,7 @@ static int parse_size(struct span s, unsigned long long *out)
         if (mult != 1)
             s.n--;
     }
-    if (parse_uint(s, ~0ULL / mult, &v) != 0)
+    if (parse_uint(s, ~0ULL / mult, &v) != 0 || v == 0)   /* 0 is ambiguous: omit the key instead */
         return -1;
     *out = v * mult;
     return 0;

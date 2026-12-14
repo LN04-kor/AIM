@@ -256,15 +256,29 @@ static void test_commit_and_read(void)
     rm_rf(st);
 }
 
+/* An empty request still stores the required (locked) features. */
 static void test_commit_empty_set(void)
 {
     char buf[16];
     pkos_set s = 123;
     new_state();
     CHECK_EQ(commit(0), 1);
-    CHECK_EQ(read_file("generations/1/features", buf, sizeof buf), 0);
+    CHECK(read_file("generations/1/features", buf, sizeof buf) >= 0);
+    CHECK_STREQ(buf, "core\n");
+    CHECK_EQ(pkos_gen_read(st, 1, cat, &s, err, sizeof err), 0);
+    CHECK_EQ(s, F("core", NULL, NULL, NULL));
+    rm_rf(st);
+}
+
+/* An empty file is a well-formed generation (the empty set). */
+static void test_read_empty_file(void)
+{
+    pkos_set s = 123;
+    new_state();
+    raw_gen("1", "");
     CHECK_EQ(pkos_gen_read(st, 1, cat, &s, err, sizeof err), 0);
     CHECK_EQ(s, 0);
+    CHECK_EQ(pkos_gen_valid(st, 1, cat, err, sizeof err), 0);
     rm_rf(st);
 }
 
@@ -746,6 +760,68 @@ static void test_symlinked_generations_dir_is_error(void)
     rm_rf(st);
 }
 
+/* Locked features (and what they need) always run, so commit stores them even
+ * when the caller's set omits them, and validity is judged with them added:
+ * an old generation is never invalidated just because a catalog update made
+ * another feature locked. */
+static void test_commit_adds_required_features(void)
+{
+    char buf[128];
+    new_state();
+    CHECK_EQ(commit(F("logging", NULL, NULL, NULL)), 1);
+    CHECK(read_file("generations/1/features", buf, sizeof buf) >= 0);
+    CHECK_STREQ(buf, "core\nlogging\n");
+    rm_rf(st);
+}
+
+static void test_generation_without_locked_feature_is_valid(void)
+{
+    new_state();
+    raw_gen("1", "logging\n");
+    CHECK_EQ(pkos_gen_valid(st, 1, cat, err, sizeof err), 0);
+    rm_rf(st);
+}
+
+static void test_required_dependencies_count_for_validity(void)
+{
+    char buf[128];
+    unsigned id = 0;
+    struct pkos_catalog *lcat = malloc(sizeof *lcat);
+    memcpy(lcat, cat, sizeof *lcat);
+    lcat->feat[pkos_catalog_feat_index(lcat, "time")].locked = 1;   /* time needs logging */
+    new_state();
+    raw_gen("1", "diagnostics\n");                     /* probe needs time.now@1 */
+    CHECK_EQ(pkos_gen_valid(st, 1, cat, err, sizeof err), 1);
+    CHECK_EQ(pkos_gen_valid(st, 1, lcat, err, sizeof err), 0);
+    CHECK_EQ(pkos_gen_commit(st, lcat, F("diagnostics", NULL, NULL, NULL), &id, err, sizeof err), 0);
+    CHECK_EQ(id, 2);
+    CHECK(read_file("generations/2/features", buf, sizeof buf) >= 0);
+    CHECK_STREQ(buf, "core\ndiagnostics\nlogging\ntime\n");
+    free(lcat);
+    rm_rf(st);
+}
+
+/* A leftover <id>.tmp holding foreign files cannot be cleaned safely; the
+ * error must name it so the user can remove it, and commits work again after. */
+static void test_stale_tmp_with_foreign_files_reports_path(void)
+{
+    char p[PATH_MAX + 64];
+    unsigned id = 31;
+    new_state();
+    commit(CORE_LOG);
+    mk("generations/2.tmp");
+    put("generations/2.tmp/junk", "x");
+    CHECK_EQ(pkos_gen_commit(st, cat, ALL, &id, err, sizeof err), -1);
+    CHECK(strstr(err, "generations/2.tmp") != NULL);
+    CHECK(strstr(err, "remove it") != NULL);
+    CHECK_EQ(id, 31);
+    CHECK_EQ(cur(), 1);
+    snprintf(p, sizeof p, "%s/generations/2.tmp", st);
+    rm_rf(p);
+    CHECK_EQ(commit(ALL), 2);
+    rm_rf(st);
+}
+
 /* An I/O error while judging a candidate must stop rollback, not make it skip
  * to an older generation as if the candidate were invalid. */
 static void test_rollback_io_error_does_not_skip(void)
@@ -1082,6 +1158,7 @@ int main(void)
     RUN(test_no_current_initially);
     RUN(test_commit_and_read);
     RUN(test_commit_empty_set);
+    RUN(test_read_empty_file);
     RUN(test_commit_rejects_bits_outside_catalog);
     RUN(test_commit_rejects_unsatisfied_set);
     RUN(test_commit_leaves_no_temporaries);
@@ -1113,6 +1190,10 @@ int main(void)
     RUN(test_symlinked_generation_is_invalid);
     RUN(test_symlinked_generations_dir_is_error);
     RUN(test_open_error_is_error);
+    RUN(test_commit_adds_required_features);
+    RUN(test_generation_without_locked_feature_is_valid);
+    RUN(test_required_dependencies_count_for_validity);
+    RUN(test_stale_tmp_with_foreign_files_reports_path);
     RUN(test_rollback_io_error_does_not_skip);
     RUN(test_latest_valid_io_error_does_not_skip);
     RUN(test_current_rejects_malformed);

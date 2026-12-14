@@ -140,6 +140,11 @@ static int validate(const struct pkos_catalog *c, char *err, size_t errlen)
                         return fail(err, errlen, "interface '%s' provided by both '%s' and '%s'",
                                     c->comp[i].provides[p], c->comp[i].name, c->comp[j].name);
 
+    pkos_set required;
+    char why[256];
+    if (pkos_graph_required(c, &required, why, sizeof why) != 0)
+        return fail(err, errlen, "locked features cannot be satisfied: %s", why);
+
     int order[PKOS_CATALOG_MAX];
     pkos_set all = c->n_comp == 64 ? ~0ULL : (1ULL << c->n_comp) - 1;
     if (pkos_graph_start_order(c, all, order, NULL, PKOS_CATALOG_MAX) < 0)

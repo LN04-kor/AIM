@@ -387,8 +387,13 @@ static void test_memory_values(void)
     CHECK_EQ(m.memory_max, 4096);
     CHECK_EQ(parse(COMP_HEAD "limits.memory = 2G\n"), 0);
     CHECK_EQ(m.memory_max, 2ULL << 30);
-    CHECK_EQ(parse(COMP_HEAD "limits.memory = 0\n"), 0);
-    CHECK_EQ(m.memory_max, 0);
+    /* Omitting the key means "no limit"; an explicit 0 is ambiguous and refused. */
+    CHECK_EQ(parse(COMP_HEAD "limits.memory = 0\n"), -1);
+    CHECK(strstr(err, "invalid size") != NULL);
+    CHECK_EQ(parse(COMP_HEAD "limits.memory = 0K\n"), -1);
+    CHECK_EQ(parse(COMP_HEAD "limits.memory = 0G\n"), -1);
+    CHECK_EQ(parse(COMP_HEAD "limits.memory = 1\n"), 0);
+    CHECK_EQ(m.memory_max, 1);
     CHECK_EQ(parse(COMP_HEAD "limits.memory = 1234\n"), 0);
     CHECK_EQ(m.memory_max, 1234);
     CHECK_EQ(parse(COMP_HEAD "limits.memory = 8m\n"), -1);

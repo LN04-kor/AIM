@@ -99,7 +99,7 @@ struct pkos_manifest {
     int n_components; char components[PKOS_LIST_MAX][PKOS_NAME_MAX]; /* feature 전용 */
     int n_ro_paths; char ro_paths[PKOS_LIST_MAX][PKOS_PATH_MAX];
     int net;                         /* 0/1, 기본 0 */
-    unsigned long long memory_max;   /* 바이트, 0 = 제한 없음 */
+    unsigned long long memory_max;   /* 바이트. 0 = 키 생략 = 제한 없음(명시적 0은 오류) */
 };
 int pkos_manifest_parse(const char *buf, size_t len, struct pkos_manifest *out, char *err, size_t errlen);
 int pkos_manifest_load(const char *path, struct pkos_manifest *out, char *err, size_t errlen);
@@ -115,7 +115,7 @@ int pkos_manifest_load(const char *path, struct pkos_manifest *out, char *err, s
 - 목록 값은 공백으로 구분하며 최대 16개다.
 - 키(`kind`별로 허용 집합이 다르며, 허용되지 않은 키는 오류):
   - 공통: `kind`(`component`|`feature`, 첫 번째 유효 줄이어야 함), `name`
-  - component: `version`, `exec`, `provides`, `requires`, `sandbox.ro_paths`, `sandbox.net`(`yes`|`no`), `limits.memory`(정수 + 선택 접미사 `K`/`M`/`G`)
+  - component: `version`, `exec`, `provides`, `requires`, `sandbox.ro_paths`, `sandbox.net`(`yes`|`no`), `limits.memory`(1 이상 정수 + 선택 접미사 `K`/`M`/`G`, 생략하면 제한 없음)
   - feature: `title`, `components`, `locked`(`yes`|`no`)
 - 필수 키: component는 `name`, `version`, `exec`. feature는 `name`, `title`, `components`(값이 빈 목록이어도 됨).
 
@@ -247,9 +247,9 @@ int pkos_gen_read(const char *state_dir, unsigned id, const struct pkos_catalog 
     /* 1(무효): 형식 오류, 카탈로그에 없는 기능, 8192바이트 초과, 정규 파일 아님, features 없음, 세대 항목이 디렉터리 아님.
        -1: id 0, 없는 세대, I/O 오류. 의존성 검사는 안 함 */
 int pkos_gen_valid(const char *state_dir, unsigned id, const struct pkos_catalog *, char *err, size_t errlen);
-    /* read 성공 + pkos_graph_check 통과면 0, 무효면 1, 오류면 -1 */
+    /* read 성공 + pkos_graph_check(저장 집합 | 필수 집합) 통과면 0, 무효면 1, 오류면 -1 */
 int pkos_gen_commit(const char *state_dir, const struct pkos_catalog *, pkos_set features, unsigned *out_id,
-                    char *err, size_t errlen);  /* features가 pkos_graph_check를 통과해야 한다 */
+                    char *err, size_t errlen);  /* features | 필수 집합을 기록. 그 결과가 pkos_graph_check를 통과해야 한다 */
 int pkos_gen_switch(const char *state_dir, unsigned id, const struct pkos_catalog *, char *err, size_t errlen);
     /* 유효 세대로만 전환. 무효·id 0·없는 세대는 -1 (current는 부팅이 거부할 세대를 가리키지 않는다) */
 int pkos_gen_rollback(const char *state_dir, const struct pkos_catalog *, unsigned *out_id, char *err, size_t errlen);
@@ -267,9 +267,12 @@ int pkos_gen_latest_valid(const char *state_dir, const struct pkos_catalog *, un
   - 저장소 안의 심볼릭 링크는 `current`뿐이다. 세대 항목이나 features가 링크면 무효(1), `generations/` 자체가 링크면 손상된 저장소라 모든 함수가 -1이다(O_NOFOLLOW로 연다).
 - 파일 시스템 접근은 state_dir fd 기준 `*at` 호출만 쓴다(경로 이어붙이기 없음). commit/switch/rollback은 state_dir에 배타 flock을 잡아 쓰기를 직렬화한다.
 - 커밋 순서: flock → `generations/` 없으면 생성 + state_dir fsync → id = 최댓값 + 1(최댓값이 4294967295면 overflow 오류) → 남은 `<id>.tmp` 정리 → `<id>.tmp/features`를 O_EXCL로 만들어 부분 쓰기·EINTR을 처리하며 전부 쓰기 → 파일 fsync, close 확인, tmp 디렉터리 fsync → `rename(<id>.tmp, <id>)` → `generations/` fsync → `current.tmp` 심볼릭 링크 → `rename(current.tmp, current)` → state_dir fsync. 링크 교체 전에 실패하면 만든 세대 디렉터리를 지운다.
+- **필수 집합:** `pkos_graph_required(cat, &out, err, errlen)`(Task 2 graph에 추가) = 잠긴 기능 + 그 의존성 닫힘. 실행 집합은 항상 `저장 집합 | 필수 집합`이다. 카탈로그는 필수 집합을 만족할 수 없으면 로드를 거부한다.
+- **남은 `<id>.tmp`:** features 외 파일이 있으면 지우지 않고 `leftover generations/<id>.tmp holds unexpected files; remove it` 오류를 낸다.
 - **fsync 예외:** `current` 교체 뒤 state_dir fsync가 실패하면 링크는 이미 바뀌어 되돌릴 수 없다. 이때는 -1("fsync: ...")을 돌려주되 새 세대를 지우지 않는다. 호출자는 오류 후 `pkos_gen_current`를 다시 읽는다.
 
-- [x] **Step 1: 실패하는 테스트 작성** — `tests/unit/test_generation.c` (임시 디렉터리 + catalog-basic, 51개)
+- [x] **Step 1: 실패하는 테스트 작성** — `tests/unit/test_generation.c` (임시 디렉터리 + catalog-basic, 56개)
+  - 필수 집합: 빈 요청도 `core` 기록, 잠긴 기능이 빠진 세대도 유효, 잠긴 기능의 의존성이 유효성 판정에 포함, 낯선 파일이 든 `.tmp`는 경로를 알려주고 지운 뒤에는 커밋 성공
   - current 손상(2)과 I/O 오류(-1) 구분, 심볼릭 링크 세대 항목·features는 무효, 링크된 `generations/`는 오류
   - 무효/오류 구분: 형식 오류·FIFO·초과 크기·features 없음·디렉터리 아님 → 1, 없는 세대·id 0·read/openat 오류 → -1, 무효 세대로 switch 거부, rollback/latest_valid가 I/O 오류에서 멈춤(건너뛰지 않음)
   - 기본: commit/read와 파일 바이트 정확성, 빈 집합, current 없음 → 1, 상대 링크, 범위 밖 비트·의존성 불충족 commit 거부, 임시 파일 잔존 없음
@@ -475,6 +478,7 @@ int  pkos_sup_status(const struct pkos_supervisor *, char *buf, size_t len);
        - current가 손상(2)이거나 `pkos_gen_valid`가 1(무효)이면 `pkos_gen_latest_valid`로 고른 세대로 `pkos_gen_switch`하고 `pkos-init: generation <n> invalid, using <m>`을 로그로 남긴다(current가 깨져 n을 알 수 없으면 `pkos-init: current generation unreadable, using <m>`).
        - `latest_valid`가 1(유효 세대 없음)일 때만 `default-features`로 새 세대를 커밋한다.
        - `pkos_gen_current`, `pkos_gen_valid`, `latest_valid` 중 하나라도 -1(I/O 오류)이면 세대를 바꾸거나 새로 쓰지 않는다. `pkos-init: generation store error: <err>`를 남기고 `default-features`로 메모리에서만 부팅한다(디스크의 사용자 구성을 덮어쓰지 않기 위해).
+       - 부품을 띄울 집합은 `읽은 세대 집합 | pkos_graph_required`다.
     3. `pkos-broker`를 fd 3에 socketpair를 연결해 시작한다. broker는 샌드박스에 넣지 않는다.
     4. 재조정을 실행한다.
     5. `ROOT/run/pkos/init.sock`(SOCK_SEQPACKET)을 연다.
@@ -514,6 +518,7 @@ int  pkos_sup_status(const struct pkos_supervisor *, char *buf, size_t len);
   - `pkos [--root DIR] feature list` — 기능마다 한 줄
     - 형식: `[x] <name> <title>` 또는 `[ ] <name> <title>`
     - 잠긴 기능이면 줄 끝에 ` (잠김)`을 붙인다. name은 12칸 왼쪽 정렬이다.
+    - `[x]` 여부는 실행 집합(`저장 집합 | pkos_graph_required`) 기준이다. add/remove도 실행 집합을 `enabled`로 넘긴다.
   - `pkos feature remove <name> [-y]`
     - 영향받는 기능이 있으면 `영향: 다음 기능도 함께 제거됩니다: a, b`(이름순, 쉼표와 공백 구분)를 출력하고 확인을 받는다.
     - 영향이 없으면 바로 적용한다.
