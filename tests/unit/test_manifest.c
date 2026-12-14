@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#include <signal.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "check.h"
 #include "../../src/lib/manifest.h"
@@ -528,6 +530,40 @@ static void test_values_and_keys_are_trimmed(void)
     CHECK_STREQ(m.title, "spaced title");
 }
 
+static void on_alarm(int sig)
+{
+    (void)sig;
+    static const char msg[] = "test_load_rejects_fifo: pkos_manifest_load blocked on a FIFO\n";
+    if (write(2, msg, sizeof msg - 1) < 0) { /* nothing else to do */ }
+    _exit(1);
+}
+
+static void test_load_rejects_fifo(void)
+{
+    /* open() on a FIFO blocks until a writer appears; a FIFO named *.comp in
+     * the catalog must fail fast instead of hanging boot. */
+    char dir[] = "/tmp/pkos-fifo-XXXXXX", path[64];
+    CHECK(mkdtemp(dir) != NULL);
+    snprintf(path, sizeof path, "%s/x.comp", dir);
+    CHECK_EQ(mkfifo(path, 0644), 0);
+    signal(SIGALRM, on_alarm);
+    alarm(5);
+    CHECK_EQ(pkos_manifest_load(path, &m, err, sizeof err), -1);
+    alarm(0);
+    CHECK(strstr(err, "not a regular file") != NULL);
+    unlink(path);
+    rmdir(dir);
+}
+
+static void test_load_rejects_directory(void)
+{
+    char dir[] = "/tmp/pkos-dir-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    CHECK_EQ(pkos_manifest_load(dir, &m, err, sizeof err), -1);
+    CHECK(strstr(err, "not a regular file") != NULL);
+    rmdir(dir);
+}
+
 int main(void)
 {
     RUN(test_component_ok);
@@ -589,5 +625,7 @@ int main(void)
     RUN(test_line_numbers_count_skipped_lines);
     RUN(test_load_missing_file);
     RUN(test_values_and_keys_are_trimmed);
+    RUN(test_load_rejects_fifo);
+    RUN(test_load_rejects_directory);
     return CHECK_DONE();
 }

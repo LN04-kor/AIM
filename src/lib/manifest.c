@@ -6,6 +6,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define FILE_MAX 4096
@@ -368,10 +369,17 @@ int pkos_manifest_load(const char *path, struct pkos_manifest *out, char *err, s
 {
     char buf[FILE_MAX + 1];
     size_t len = 0;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    /* O_NONBLOCK: opening a FIFO must not block waiting for a writer. Only
+     * regular files are manifests (FIFOs, devices and directories are refused). */
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    struct stat st;
 
     if (fd < 0)
         return fail(err, errlen, 0, "%s: %s", path, strerror(errno));
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return fail(err, errlen, 0, "%s: not a regular file", path);
+    }
     while (len < sizeof buf) {
         ssize_t r = read(fd, buf + len, sizeof buf - len);
         if (r < 0) {

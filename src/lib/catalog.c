@@ -48,7 +48,17 @@ static int load_kind(const char *dir, const char *sub, const char *ext, enum pko
     if (!d)
         return fail(err, errlen, "%s: %s", path, strerror(errno));
 
-    while ((de = readdir(d)) != NULL) {
+    /* readdir() returns NULL both at the end and on error; only errno tells
+     * them apart, so clear it before every call and check it afterwards. */
+    for (;;) {
+        errno = 0;
+        if ((de = readdir(d)) == NULL) {
+            if (errno != 0) {
+                fail(err, errlen, "%s: %s", path, strerror(errno));
+                goto out;
+            }
+            break;
+        }
         size_t len = strlen(de->d_name);
         if (de->d_name[0] == '.' || len <= extlen || strcmp(de->d_name + len - extlen, ext) != 0)
             continue;

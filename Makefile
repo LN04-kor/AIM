@@ -34,9 +34,12 @@ build/asan/libpkos.a: $(ASAN_OBJ)
 	@mkdir -p $(dir $@)
 	rm -f $@ && ar rcs $@ $^
 
+# Per-test link flags, e.g. symbol wrapping for fault injection.
+LDFLAGS_test_graph := -Wl,--wrap=readdir
+
 build/test/%: tests/unit/%.c tests/unit/check.h build/asan/libpkos.a
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(SANFLAGS) $< build/asan/libpkos.a -o $@
+	$(CC) $(CFLAGS) $(SANFLAGS) $< build/asan/libpkos.a $(LDFLAGS_$*) -o $@
 
 test-unit: $(UNIT_BIN)
 	@fail=0; for t in $(UNIT_BIN); do echo "== $$t"; ./$$t || fail=1; done; \

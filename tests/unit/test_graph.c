@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: MIT */
+#include <dirent.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -11,6 +13,27 @@
 
 static struct pkos_catalog *cat;
 static char err[512];
+
+/* ---- readdir fault injection (linked with -Wl,--wrap=readdir) ------------ */
+
+struct dirent *__real_readdir(DIR *);
+static int readdir_fail_after = -1;   /* -1: never fail */
+static int readdir_calls;
+
+struct dirent *__wrap_readdir(DIR *d)
+{
+    if (readdir_fail_after >= 0 && readdir_calls++ >= readdir_fail_after) {
+        errno = EIO;
+        return NULL;
+    }
+    return __real_readdir(d);
+}
+
+static void inject_readdir_failure(int after_calls)
+{
+    readdir_calls = 0;
+    readdir_fail_after = after_calls;
+}
 
 /* ---- helpers ------------------------------------------------------------ */
 
@@ -126,6 +149,8 @@ static int load_tmp(void)
     return r;
 }
 
+static void make_many_features(int n);
+
 /* ---- catalog ------------------------------------------------------------ */
 
 static void test_load_sorted(void)
@@ -189,6 +214,47 @@ static void test_catalog_missing_dir(void)
 {
     CHECK_EQ(pkos_catalog_load("/nonexistent/pkos", cat, err, sizeof err), -1);
     CHECK(strstr(err, "/nonexistent/pkos") != NULL);
+}
+
+static void test_catalog_readdir_error_is_an_error(void)
+{
+    /* readdir() returns NULL both at the end and on error; an error after the
+     * first entries must not be mistaken for a complete (partial) listing. */
+    struct pkos_catalog *before = malloc(sizeof *before);
+    load_fixture();
+    memcpy(before, cat, sizeof *cat);
+    inject_readdir_failure(2);
+    err[0] = '\0';
+    CHECK_EQ(pkos_catalog_load(FIXTURE, cat, err, sizeof err), -1);
+    inject_readdir_failure(-1);
+    CHECK(strstr(err, FIXTURE "/components") != NULL);
+    CHECK(strstr(err, strerror(EIO)) != NULL);
+    CHECK(memcmp(before, cat, sizeof *cat) == 0);
+    free(before);
+}
+
+static void test_catalog_readdir_error_in_features_dir(void)
+{
+    /* components/ has 5 entries (., .., 3 files) + end-of-dir; fail inside features/. */
+    inject_readdir_failure(6 + 2);
+    err[0] = '\0';
+    CHECK_EQ(pkos_catalog_load(FIXTURE, cat, err, sizeof err), -1);
+    inject_readdir_failure(-1);
+    CHECK(strstr(err, FIXTURE "/features") != NULL);
+}
+
+static void test_catalog_readdir_error_with_valid_partial_listing(void)
+{
+    /* Worst case: every subset of these features is a valid catalog, so a
+     * truncated listing would pass all other validation. components/ is empty
+     * (".", "..", end = 3 calls); fail after 3 more calls inside features/. */
+    make_many_features(5);
+    inject_readdir_failure(3 + 3);
+    int r = load_tmp();
+    inject_readdir_failure(-1);
+    CHECK_EQ(r, -1);
+    CHECK(strstr(err, "/features") != NULL);
+    CHECK(strstr(err, strerror(EIO)) != NULL);
 }
 
 static void test_catalog_rejects_duplicate_provider(void)
@@ -695,6 +761,9 @@ int main(void)
     RUN(test_lookups);
     RUN(test_system_catalog_matches_fixture);
     RUN(test_catalog_missing_dir);
+    RUN(test_catalog_readdir_error_is_an_error);
+    RUN(test_catalog_readdir_error_in_features_dir);
+    RUN(test_catalog_readdir_error_with_valid_partial_listing);
     RUN(test_catalog_rejects_duplicate_provider);
     RUN(test_catalog_rejects_orphan_component);
     RUN(test_catalog_rejects_component_in_two_features);
