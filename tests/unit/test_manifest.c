@@ -152,6 +152,83 @@ static void test_no_trailing_newline_ok(void)
     CHECK_STREQ(m.exec, "/x");
 }
 
+static int title_parse(const char *title)
+{
+    char buf[256];
+    snprintf(buf, sizeof buf, "kind = feature\nname = f\ntitle = %s\ncomponents =\n", title);
+    return parse(buf);
+}
+
+static void test_reject_invalid_utf8_byte(void)
+{
+    CHECK_EQ(title_parse("bad\xff"), -1);
+    CHECK(starts_with(err, "line 3:"));
+    CHECK(strstr(err, "UTF-8") != NULL);
+}
+
+static void test_reject_overlong_utf8(void)
+{
+    CHECK_EQ(title_parse("\xc0\xaf"), -1);
+    CHECK_EQ(title_parse("\xe0\x80\xaf"), -1);
+}
+
+static void test_reject_utf8_surrogate(void)
+{
+    CHECK_EQ(title_parse("\xed\xa0\x80"), -1);
+}
+
+static void test_reject_utf8_above_max(void)
+{
+    CHECK_EQ(title_parse("\xf4\x90\x80\x80"), -1);
+}
+
+static void test_reject_truncated_utf8(void)
+{
+    CHECK_EQ(title_parse("\xe0\xa4"), -1);
+    CHECK(starts_with(err, "line 3:"));
+}
+
+static void test_reject_invalid_utf8_in_comment(void)
+{
+    CHECK_EQ(parse("# \xfe\nkind = component\nname = x\nversion = 1\nexec = /x\n"), -1);
+    CHECK(starts_with(err, "line 1:"));
+}
+
+static void test_reject_escape_sequence(void)
+{
+    CHECK_EQ(title_parse("\x1b[2Kfake"), -1);
+    CHECK(strstr(err, "control character") != NULL);
+}
+
+static void test_reject_c1_control(void)
+{
+    CHECK_EQ(title_parse("a\xc2\x9b" "2K"), -1);
+    CHECK(strstr(err, "control character") != NULL);
+}
+
+static void test_reject_del(void)
+{
+    CHECK_EQ(title_parse("a\x7f"), -1);
+}
+
+static void test_accept_multibyte_utf8(void)
+{
+    CHECK_EQ(title_parse("시계 \xf0\x9f\x95\x90"), 0);
+    CHECK_STREQ(m.title, "시계 \xf0\x9f\x95\x90");
+}
+
+static void test_reject_exec_with_whitespace(void)
+{
+    CHECK_EQ(parse("kind = component\nname = x\nversion = 1\nexec = /pkos/bin/a b\n"), -1);
+    CHECK(starts_with(err, "line 4:"));
+    CHECK_EQ(parse("kind = component\nname = x\nversion = 1\nexec = /pkos/bin/a\tb\n"), -1);
+}
+
+static void test_accept_tab_in_title(void)
+{
+    CHECK_EQ(title_parse("a\tb"), 0);
+}
+
 int main(void)
 {
     RUN(test_component_ok);
@@ -172,5 +249,17 @@ int main(void)
     RUN(test_reject_nul_byte);
     RUN(test_reject_too_many_list_items);
     RUN(test_no_trailing_newline_ok);
+    RUN(test_reject_invalid_utf8_byte);
+    RUN(test_reject_overlong_utf8);
+    RUN(test_reject_utf8_surrogate);
+    RUN(test_reject_utf8_above_max);
+    RUN(test_reject_truncated_utf8);
+    RUN(test_reject_invalid_utf8_in_comment);
+    RUN(test_reject_escape_sequence);
+    RUN(test_reject_c1_control);
+    RUN(test_reject_del);
+    RUN(test_accept_multibyte_utf8);
+    RUN(test_reject_exec_with_whitespace);
+    RUN(test_accept_tab_in_title);
     return CHECK_DONE();
 }

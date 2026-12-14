@@ -83,9 +83,16 @@ static int valid_iface(struct span s)
     return 1;
 }
 
+/* Absolute path without whitespace (whitespace separates list items, so the same
+ * rule applies to single paths and path lists). */
 static int valid_abs_path(struct span s)
 {
-    return s.n > 0 && s.n < PKOS_PATH_MAX && s.p[0] == '/';
+    if (s.n == 0 || s.n >= PKOS_PATH_MAX || s.p[0] != '/')
+        return 0;
+    for (size_t i = 0; i < s.n; i++)
+        if (is_ws(s.p[i]))
+            return 0;
+    return 1;
 }
 
 static int parse_bool(struct span s, int *out)
@@ -127,6 +134,46 @@ static int parse_size(struct span s, unsigned long long *out)
         return -1;
     *out = v * mult;
     return 0;
+}
+
+/* Validates one raw line: strict UTF-8 (no overlong forms, surrogates or code points
+ * above U+10FFFF) and no control characters other than TAB (C0, DEL and C1).
+ * Returns NULL if valid, otherwise the reason. */
+static const char *check_text(struct span s)
+{
+    const unsigned char *p = (const unsigned char *)s.p;
+    size_t i = 0;
+
+    while (i < s.n) {
+        unsigned c = p[i];
+        if (c < 0x80) {
+            if (c == '\r')
+                return "CR not allowed";
+            if ((c < 0x20 && c != '\t') || c == 0x7f)
+                return "control character not allowed";
+            i++;
+            continue;
+        }
+
+        unsigned need, cp, min;
+        if (c >= 0xc2 && c <= 0xdf) { need = 1; cp = c & 0x1f; min = 0x80; }
+        else if (c >= 0xe0 && c <= 0xef) { need = 2; cp = c & 0x0f; min = 0x800; }
+        else if (c >= 0xf0 && c <= 0xf4) { need = 3; cp = c & 0x07; min = 0x10000; }
+        else return "invalid UTF-8";
+        if (need >= s.n - i)   /* sequence truncated at end of line */
+            return "invalid UTF-8";
+        for (unsigned k = 1; k <= need; k++) {
+            if ((p[i + k] & 0xc0) != 0x80)
+                return "invalid UTF-8";
+            cp = (cp << 6) | (p[i + k] & 0x3f);
+        }
+        if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
+            return "invalid UTF-8";
+        if (cp >= 0x80 && cp <= 0x9f)
+            return "control character not allowed";
+        i += need + 1;
+    }
+    return NULL;
 }
 
 enum list_kind { L_NAME, L_IFACE, L_PATH };
@@ -261,10 +308,9 @@ int pkos_manifest_parse(const char *buf, size_t len, struct pkos_manifest *out,
 
         if (raw.n > LINE_MAX_LEN)
             return fail(err, errlen, line, "line exceeds %d bytes", LINE_MAX_LEN);
-        if (memchr(raw.p, '\0', raw.n))
-            return fail(err, errlen, line, "NUL byte not allowed");
-        if (memchr(raw.p, '\r', raw.n))
-            return fail(err, errlen, line, "CR not allowed");
+        const char *bad = check_text(raw);
+        if (bad)
+            return fail(err, errlen, line, "%s", bad);
 
         struct span s = trim(raw);
         if (s.n == 0 || s.p[0] == '#')
