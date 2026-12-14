@@ -13,6 +13,10 @@
  * <id> is a decimal number 1..4294967295 without leading zeros; other entries
  * in generations/ (e.g. "<id>.tmp" left by an interrupted commit) are ignored.
  * File system access is relative to directory fds (no path concatenation).
+ * The store holds no symlinks except `current`: generations/ itself, a
+ * generation entry or its features file is never followed through a symlink
+ * (a symlinked entry or file is an invalid generation; a symlinked
+ * generations/ is a damaged store, reported as an error everywhere).
  * Mutating calls (commit, switch, rollback) hold an exclusive flock on
  * state_dir, so concurrent writers are serialized.
  *
@@ -33,6 +37,11 @@
 
 #define PKOS_GEN_FILE_MAX 8192
 
+/* 0 with *out_id; 1 if there is no `current` entry (fresh store); 2 if
+ * `current` exists but is broken: not a symlink, target not exactly
+ * "generations/<id>", or the target is not an existing directory (reason in
+ * err); -1 on I/O errors. Only 2 justifies repairing current (boot fallback);
+ * -1 must not be treated as broken. */
 int pkos_gen_current(const char *state_dir, unsigned *out_id, char *err, size_t errlen);
 
 /* Reads generation `id`. 1 if it exists but is invalid: malformed file, unknown
@@ -60,7 +69,9 @@ int pkos_gen_switch(const char *state_dir, unsigned id, const struct pkos_catalo
 /* Switches to the largest valid generation below the current one, skipping
  * invalid ones. Returns 1 (with the user-facing message "되돌릴 이전 세대가
  * 없습니다") if there is none; -1 if there is no readable current generation or
- * an error occurs while judging a candidate (no older generation is tried). */
+ * an error occurs while judging a candidate (no older generation is tried).
+ * A broken current (see pkos_gen_current) gives -1 with "현재 세대 링크가
+ * 손상되었습니다 (...)". */
 int pkos_gen_rollback(const char *state_dir, const struct pkos_catalog *, unsigned *out_id,
                       char *err, size_t errlen);
 

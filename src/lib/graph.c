@@ -161,6 +161,7 @@ int pkos_graph_start_order(const struct pkos_catalog *c, pkos_set comps, int *or
     /* Peel the set in layers: a component joins the current layer once all of
      * its in-set providers sit in earlier layers. This yields the longest-path
      * level; each layer is emitted in index (= name) order. */
+    int tmp_order[64], tmp_level[64];   /* outputs are written only on success */
     pkos_set remaining = comps;
     int count = 0;
     for (int lv = 0; remaining; lv++) {
@@ -182,12 +183,14 @@ int pkos_graph_start_order(const struct pkos_catalog *c, pkos_set comps, int *or
         for (int i = 0; i < c->n_comp; i++) {
             if (!(layer & BIT(i)))
                 continue;
-            order[count] = i;
-            if (level)
-                level[count] = lv;
+            tmp_order[count] = i;
+            tmp_level[count] = lv;
             count++;
         }
         remaining &= ~layer;
     }
+    memcpy(order, tmp_order, (size_t)count * sizeof *order);
+    if (level)
+        memcpy(level, tmp_level, (size_t)count * sizeof *level);
     return count;
 }

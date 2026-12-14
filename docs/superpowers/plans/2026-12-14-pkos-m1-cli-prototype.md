@@ -231,7 +231,7 @@ int pkos_graph_start_order(const struct pkos_catalog *, pkos_set comps, int *ord
 
 **Files:**
 - Create: `src/lib/generation.{h,c}`, `tests/unit/test_generation.c`
-- Modify: `Makefile`(`LDFLAGS_test_generation := -Wl,--wrap=write,--wrap=fsync,--wrap=renameat,--wrap=readdir,--wrap=read,--wrap=openat`)
+- Modify: `Makefile`(`LDFLAGS_test_generation := -Wl,--wrap=write,--wrap=fsync,--wrap=renameat,--wrap=readdir,--wrap=read,--wrap=openat,--wrap=readlinkat,--wrap=fstatat`)
 
 **Interfaces:**
 - Consumes: `struct pkos_catalog`, `pkos_set`, `pkos_catalog_feat_index`, `pkos_graph_check`
@@ -240,7 +240,8 @@ int pkos_graph_start_order(const struct pkos_catalog *, pkos_set comps, int *ord
 ```c
 #define PKOS_GEN_FILE_MAX 8192
 int pkos_gen_current(const char *state_dir, unsigned *out_id, char *err, size_t errlen);
-    /* current 링크가 없으면 1. 링크가 아니거나, 대상이 "generations/<정규 id>"가 아니거나, 대상 디렉터리가 없으면 -1 */
+    /* current 항목이 없으면 1. 손상(링크가 아님, 대상이 정확히 "generations/<정규 id>"가 아님, 대상이 존재하는 디렉터리가 아님)이면 2.
+       readlink·stat I/O 오류면 -1. current를 고쳐 써도 되는 것은 2뿐이다 */
 int pkos_gen_read(const char *state_dir, unsigned id, const struct pkos_catalog *, pkos_set *out,
                   char *err, size_t errlen);
     /* 1(무효): 형식 오류, 카탈로그에 없는 기능, 8192바이트 초과, 정규 파일 아님, features 없음, 세대 항목이 디렉터리 아님.
@@ -263,11 +264,13 @@ int pkos_gen_latest_valid(const char *state_dir, const struct pkos_catalog *, un
   - 세대 파일: `state_dir/generations/<id>/features`. 기능 이름을 한 줄에 하나씩, 바이트 오름차순, 각 줄은 `\n`으로 끝난다(빈 집합은 빈 파일). 중복·역순·빈 줄·CR·마지막 줄바꿈 누락·8192바이트 초과·정규 파일이 아닌 것은 형식 오류다.
   - `<id>`: 1..4294967295 십진수, 앞자리 0 금지. 그 밖의 이름(`7.tmp`, `007`, `abc`)은 무시한다.
   - 활성 세대: `state_dir/current`. 정확히 `generations/<id>`를 가리키는 상대 경로 심볼릭 링크다.
+  - 저장소 안의 심볼릭 링크는 `current`뿐이다. 세대 항목이나 features가 링크면 무효(1), `generations/` 자체가 링크면 손상된 저장소라 모든 함수가 -1이다(O_NOFOLLOW로 연다).
 - 파일 시스템 접근은 state_dir fd 기준 `*at` 호출만 쓴다(경로 이어붙이기 없음). commit/switch/rollback은 state_dir에 배타 flock을 잡아 쓰기를 직렬화한다.
 - 커밋 순서: flock → `generations/` 없으면 생성 + state_dir fsync → id = 최댓값 + 1(최댓값이 4294967295면 overflow 오류) → 남은 `<id>.tmp` 정리 → `<id>.tmp/features`를 O_EXCL로 만들어 부분 쓰기·EINTR을 처리하며 전부 쓰기 → 파일 fsync, close 확인, tmp 디렉터리 fsync → `rename(<id>.tmp, <id>)` → `generations/` fsync → `current.tmp` 심볼릭 링크 → `rename(current.tmp, current)` → state_dir fsync. 링크 교체 전에 실패하면 만든 세대 디렉터리를 지운다.
 - **fsync 예외:** `current` 교체 뒤 state_dir fsync가 실패하면 링크는 이미 바뀌어 되돌릴 수 없다. 이때는 -1("fsync: ...")을 돌려주되 새 세대를 지우지 않는다. 호출자는 오류 후 `pkos_gen_current`를 다시 읽는다.
 
-- [x] **Step 1: 실패하는 테스트 작성** — `tests/unit/test_generation.c` (임시 디렉터리 + catalog-basic, 48개)
+- [x] **Step 1: 실패하는 테스트 작성** — `tests/unit/test_generation.c` (임시 디렉터리 + catalog-basic, 51개)
+  - current 손상(2)과 I/O 오류(-1) 구분, 심볼릭 링크 세대 항목·features는 무효, 링크된 `generations/`는 오류
   - 무효/오류 구분: 형식 오류·FIFO·초과 크기·features 없음·디렉터리 아님 → 1, 없는 세대·id 0·read/openat 오류 → -1, 무효 세대로 switch 거부, rollback/latest_valid가 I/O 오류에서 멈춤(건너뛰지 않음)
   - 기본: commit/read와 파일 바이트 정확성, 빈 집합, current 없음 → 1, 상대 링크, 범위 밖 비트·의존성 불충족 commit 거부, 임시 파일 잔존 없음
   - rollback: 가장 가까운 이전 유효 세대, 무효·불충족 세대 건너뛰기, 없으면 1 + 정확한 메시지 + current 유지, current 없음/깨짐 → -1
@@ -469,9 +472,9 @@ int  pkos_sup_status(const struct pkos_supervisor *, char *buf, size_t len);
     1. 카탈로그를 로드한다.
     2. 현재 세대를 결정한다.
        - `pkos_gen_current`가 1(없음)이고 세대도 하나도 없으면 `default-features`로 세대 1을 커밋한다.
-       - current가 깨졌거나(-1) `pkos_gen_valid`가 1(무효)이면 `pkos_gen_latest_valid`로 고른 세대로 `pkos_gen_switch`하고 `pkos-init: generation <n> invalid, using <m>`을 로그로 남긴다(current가 깨져 n을 알 수 없으면 `pkos-init: current generation unreadable, using <m>`).
+       - current가 손상(2)이거나 `pkos_gen_valid`가 1(무효)이면 `pkos_gen_latest_valid`로 고른 세대로 `pkos_gen_switch`하고 `pkos-init: generation <n> invalid, using <m>`을 로그로 남긴다(current가 깨져 n을 알 수 없으면 `pkos-init: current generation unreadable, using <m>`).
        - `latest_valid`가 1(유효 세대 없음)일 때만 `default-features`로 새 세대를 커밋한다.
-       - `pkos_gen_valid`나 `latest_valid`가 -1(I/O 오류)이면 세대를 바꾸거나 새로 쓰지 않는다. `pkos-init: generation store error: <err>`를 남기고 `default-features`로 메모리에서만 부팅한다(디스크의 사용자 구성을 덮어쓰지 않기 위해).
+       - `pkos_gen_current`, `pkos_gen_valid`, `latest_valid` 중 하나라도 -1(I/O 오류)이면 세대를 바꾸거나 새로 쓰지 않는다. `pkos-init: generation store error: <err>`를 남기고 `default-features`로 메모리에서만 부팅한다(디스크의 사용자 구성을 덮어쓰지 않기 위해).
     3. `pkos-broker`를 fd 3에 socketpair를 연결해 시작한다. broker는 샌드박스에 넣지 않는다.
     4. 재조정을 실행한다.
     5. `ROOT/run/pkos/init.sock`(SOCK_SEQPACKET)을 연다.

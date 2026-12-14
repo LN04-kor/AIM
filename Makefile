@@ -36,7 +36,7 @@ build/asan/libpkos.a: $(ASAN_OBJ)
 
 # Per-test link flags, e.g. symbol wrapping for fault injection.
 LDFLAGS_test_graph := -Wl,--wrap=readdir
-LDFLAGS_test_generation := -Wl,--wrap=write,--wrap=fsync,--wrap=renameat,--wrap=readdir,--wrap=read,--wrap=openat
+LDFLAGS_test_generation := -Wl,--wrap=write,--wrap=fsync,--wrap=renameat,--wrap=readdir,--wrap=read,--wrap=openat,--wrap=readlinkat,--wrap=fstatat
 
 build/test/%: tests/unit/%.c tests/unit/check.h build/asan/libpkos.a
 	@mkdir -p $(dir $@)

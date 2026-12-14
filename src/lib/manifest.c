@@ -379,7 +379,12 @@ int pkos_manifest_loadat(int dirfd, const char *name, struct pkos_manifest *out,
 
     if (fd < 0)
         return fail(err, errlen, 0, "%s: %s", shown, strerror(errno));
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        return fail(err, errlen, 0, "%s: %s", shown, strerror(e));
+    }
+    if (!S_ISREG(st.st_mode)) {
         close(fd);
         return fail(err, errlen, 0, "%s: not a regular file", shown);
     }

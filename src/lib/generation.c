@@ -26,15 +26,14 @@ struct ctx {
     char shortbuf[PKOS_SHORT_PATH + 1];
     char *err;
     size_t errlen;
+    char reason[512];             /* last message without the state_dir prefix */
 };
 
 static void report(struct ctx *c, const char *fmt, va_list ap)
 {
-    if (c->err && c->errlen) {
-        char msg[512];
-        vsnprintf(msg, sizeof msg, fmt, ap);
-        snprintf(c->err, c->errlen, "%s: %s", c->shown, msg);
-    }
+    vsnprintf(c->reason, sizeof c->reason, fmt, ap);
+    if (c->err && c->errlen)
+        snprintf(c->err, c->errlen, "%s: %s", c->shown, c->reason);
 }
 
 /* Operation failed (I/O, missing object, bad argument): returns -1. */
@@ -108,6 +107,23 @@ static int cmp_uint(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+/* Opens generations/ without following a symlink: the store holds no symlinks
+ * except `current`. 0 with *fd; 1 if it does not exist; -1 on errors (a
+ * symlink or non-directory there is a damaged store, reported as an error). */
+static int open_gen_root(struct ctx *c, int *fd)
+{
+    int r = openat(c->statefd, GEN_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (r >= 0) {
+        *fd = r;
+        return 0;
+    }
+    if (errno == ENOENT)
+        return 1;
+    if (errno == ELOOP || errno == ENOTDIR)
+        return fail(c, GEN_DIR " is not a directory");
+    return fail(c, GEN_DIR ": %s", strerror(errno));
+}
+
 /* All canonical ids in generations/, ascending, in a malloc'ed array.
  * A missing generations/ directory is an empty store. */
 static int collect_ids(struct ctx *c, unsigned **out, size_t *count)
@@ -116,15 +132,15 @@ static int collect_ids(struct ctx *c, unsigned **out, size_t *count)
     unsigned *ids = NULL;
     struct dirent *de;
 
-    int fd = openat(c->statefd, GEN_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) {
-        if (errno == ENOENT) {
-            *out = NULL;
-            *count = 0;
-            return 0;
-        }
-        return fail(c, GEN_DIR ": %s", strerror(errno));
+    int fd;
+    int rr = open_gen_root(c, &fd);
+    if (rr == 1) {
+        *out = NULL;
+        *count = 0;
+        return 0;
     }
+    if (rr != 0)
+        return -1;
     DIR *d = fdopendir(fd);
     if (!d) {
         int e = errno;
@@ -173,28 +189,39 @@ static int collect_ids(struct ctx *c, unsigned **out, size_t *count)
  * exist, or on I/O errors. */
 static int open_features(struct ctx *c, unsigned id, int *out_fd)
 {
-    char rel[64];
+    char name[16];
     struct stat sb;
+    int root, gen, fd;
     if (id == 0)   /* same id space as list and current: 1..4294967295 */
         return fail(c, "invalid generation id 0");
-    snprintf(rel, sizeof rel, GEN_DIR "/%u/features", id);
-    int fd = openat(c->statefd, rel, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
-    if (fd < 0) {
-        int e = errno;
-        if (e != ENOENT && e != ENOTDIR)
-            return fail(c, "generation %u: %s", id, strerror(e));
-        snprintf(rel, sizeof rel, GEN_DIR "/%u", id);
-        if (fstatat(c->statefd, rel, &sb, AT_SYMLINK_NOFOLLOW) != 0) {
-            if (errno == ENOENT || errno == ENOTDIR)
-                return fail(c, "generation %u does not exist", id);
-            return fail(c, "generation %u: %s", id, strerror(errno));
-        }
-        if (!S_ISDIR(sb.st_mode))
+    int r = open_gen_root(c, &root);
+    if (r == 1)
+        return fail(c, "generation %u does not exist", id);
+    if (r != 0)
+        return -1;
+    snprintf(name, sizeof name, "%u", id);
+    gen = openat(root, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int e = errno;
+    close(root);
+    if (gen < 0) {
+        if (e == ENOENT)
+            return fail(c, "generation %u does not exist", id);
+        if (e == ELOOP || e == ENOTDIR)
             return invalid(c, "generation %u: not a directory", id);
-        return invalid(c, "generation %u: features file missing", id);
+        return fail(c, "generation %u: %s", id, strerror(e));
+    }
+    fd = openat(gen, "features", O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW);
+    e = errno;
+    close(gen);
+    if (fd < 0) {
+        if (e == ENOENT)
+            return invalid(c, "generation %u: features file missing", id);
+        if (e == ELOOP)
+            return invalid(c, "generation %u: features is a symbolic link", id);
+        return fail(c, "generation %u: %s", id, strerror(e));
     }
     if (fstat(fd, &sb) != 0) {
-        int e = errno;
+        e = errno;
         close(fd);
         return fail(c, "generation %u: %s", id, strerror(e));
     }
@@ -286,6 +313,18 @@ static int valid_gen(struct ctx *c, unsigned id, const struct pkos_catalog *cat)
     return 0;
 }
 
+/* 0 with *out; 1 no `current` entry; 2 `current` exists but is broken (not a
+ * symlink, target not exactly "generations/<id>", or the target is not an
+ * existing directory); -1 I/O error. */
+static int broken(struct ctx *c, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    report(c, fmt, ap);
+    va_end(ap);
+    return 2;
+}
+
 static int read_current(struct ctx *c, unsigned *out)
 {
     char target[64];
@@ -294,22 +333,34 @@ static int read_current(struct ctx *c, unsigned *out)
         if (errno == ENOENT)
             return 1;
         if (errno == EINVAL)
-            return fail(c, CUR_LINK " is not a symbolic link");
+            return broken(c, CUR_LINK " is not a symbolic link");
         return fail(c, CUR_LINK ": %s", strerror(errno));
     }
     if ((size_t)n >= sizeof target)
-        return fail(c, CUR_LINK ": target too long");
+        return broken(c, CUR_LINK ": target too long");
     target[n] = '\0';
     unsigned id;
     const char *prefix = GEN_DIR "/";
     size_t pl = strlen(prefix);
     if (strncmp(target, prefix, pl) != 0 || parse_id(target + pl, &id) != 0)
-        return fail(c, CUR_LINK ": unexpected target '%s'", target);
+        return broken(c, CUR_LINK ": unexpected target '%s'", target);
     struct stat sb;
-    if (fstatat(c->statefd, target, &sb, AT_SYMLINK_NOFOLLOW) != 0)
-        return fail(c, CUR_LINK ": generation %u: %s", id, strerror(errno));
+    int root;
+    int r = open_gen_root(c, &root);
+    if (r == 1)
+        return broken(c, CUR_LINK ": generation %u does not exist", id);
+    if (r != 0)
+        return -1;
+    r = fstatat(root, target + pl, &sb, AT_SYMLINK_NOFOLLOW);
+    int e = errno;
+    close(root);
+    if (r != 0) {
+        if (e == ENOENT || e == ENOTDIR)
+            return broken(c, CUR_LINK ": generation %u does not exist", id);
+        return fail(c, CUR_LINK ": generation %u: %s", id, strerror(e));
+    }
     if (!S_ISDIR(sb.st_mode))
-        return fail(c, CUR_LINK ": generation %u is not a directory", id);
+        return broken(c, CUR_LINK ": generation %u is not a directory", id);
     *out = id;
     return 0;
 }
@@ -497,11 +548,12 @@ int pkos_gen_commit(const char *state_dir, const struct pkos_catalog *cat, pkos_
     }
     unsigned id = last + 1;
 
-    int genfd = openat(c.statefd, GEN_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (genfd < 0) {
-        fail(&c, GEN_DIR ": %s", strerror(errno));
+    int genfd;
+    int gr = open_gen_root(&c, &genfd);
+    if (gr == 1)
+        fail(&c, GEN_DIR " disappeared");
+    if (gr != 0)
         goto out;
-    }
     if (write_gen(&c, genfd, id, cat, features) != 0) {
         close(genfd);
         goto out;
@@ -554,6 +606,11 @@ int pkos_gen_rollback(const char *state_dir, const struct pkos_catalog *cat, uns
     int r = read_current(&c, &cur);
     if (r == 1)
         fail(&c, "현재 세대가 없습니다");
+    else if (r == 2) {
+        char why[sizeof c.reason];
+        memcpy(why, c.reason, sizeof why);
+        fail(&c, "현재 세대 링크가 손상되었습니다 (%s)", why);
+    }
     if (r != 0 || collect_ids(&c, &ids, &n) != 0)
         goto out;
     for (size_t i = n; i-- > 0;) {

@@ -39,7 +39,8 @@ pkos_set pkos_graph_components(const struct pkos_catalog *, pkos_set features);
  *   checking that they really are is the caller's job (pkos_graph_check).
  *
  * Returns the number of components, or -1 on a dependency cycle, when max is
- * smaller than the set, or when the set has bits beyond the catalog. */
+ * smaller than the set, or when the set has bits beyond the catalog. On -1,
+ * order and level are untouched. */
 int pkos_graph_start_order(const struct pkos_catalog *, pkos_set comps, int *order, int *level, int max);
 
 #endif

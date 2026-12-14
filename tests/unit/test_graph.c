@@ -798,6 +798,26 @@ static int ref_level(const int *prov, const int *nprov, int dep[][64], pkos_set 
     return memo[i] = lv;
 }
 
+/* Catalogs reject cycles at load, but start_order is public: on a cycle found
+ * after some layers were already placed, the outputs must stay untouched. */
+static void test_start_order_cycle_leaves_outputs_untouched(void)
+{
+    int order[8], level[8];
+    load_fixture();
+    int logd = pkos_catalog_comp_index(cat, "logd");
+    int probe = pkos_catalog_comp_index(cat, "probe");
+    cat->comp[logd].n_requires = 1;                       /* logd <-> clockd */
+    snprintf(cat->comp[logd].requires[0], sizeof cat->comp[logd].requires[0], "time.now@1");
+    cat->comp[probe].n_requires = 0;                      /* probe: level 0, placed first */
+    for (int i = 0; i < 8; i++) order[i] = level[i] = -7;
+    CHECK_EQ(pkos_graph_start_order(cat, cset("clockd", "logd", "probe", NULL), order, level, 8), -1);
+    for (int i = 0; i < 8; i++) {
+        CHECK_EQ(order[i], -7);
+        CHECK_EQ(level[i], -7);
+    }
+    load_fixture();
+}
+
 static void test_start_order_properties_random(void)
 {
     static struct pkos_catalog rc;
@@ -900,6 +920,7 @@ int main(void)
     RUN(test_start_order_empty_set);
     RUN(test_start_order_max_too_small);
     RUN(test_start_order_rejects_bits_outside_catalog);
+    RUN(test_start_order_cycle_leaves_outputs_untouched);
     RUN(test_start_order_properties_random);
     free(cat);
     return CHECK_DONE();

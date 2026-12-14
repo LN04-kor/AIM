@@ -25,6 +25,8 @@ int __real_renameat(int, const char *, int, const char *);
 struct dirent *__real_readdir(DIR *);
 ssize_t __real_read(int, void *, size_t);
 int __real_openat(int, const char *, int, ...);
+ssize_t __real_readlinkat(int, const char *, char *, size_t);
+int __real_fstatat(int, const char *, struct stat *, int);
 
 static int short_writes;          /* write at most 1 byte per call */
 static int write_fail_errno;      /* fail write() with this errno */
@@ -34,6 +36,8 @@ static int fsync_calls;
 static int readdir_fail_at;       /* if > 0: the N-th readdir() from now fails with EIO */
 static int read_fail_at;          /* if > 0: the N-th read() from now fails with EIO */
 static int open_features_errno;   /* fail openat() of ".../features" for reading */
+static int readlinkat_errno;      /* fail readlinkat() */
+static int fstatat_gen_errno;     /* fail fstatat() */
 static const char *rename_fail_to; /* fail renameat() whose target name equals this */
 
 ssize_t __wrap_write(int fd, const void *buf, size_t n)
@@ -77,6 +81,21 @@ int __wrap_openat(int dfd, const char *path, int flags, ...)
     return __real_openat(dfd, path, flags, mode);
 }
 
+ssize_t __wrap_readlinkat(int dfd, const char *path, char *buf, size_t n)
+{
+    if (readlinkat_errno) { errno = readlinkat_errno; return -1; }
+    return __real_readlinkat(dfd, path, buf, n);
+}
+
+int __wrap_fstatat(int dfd, const char *path, struct stat *sb, int flags)
+{
+    if (fstatat_gen_errno) {
+        errno = fstatat_gen_errno;
+        return -1;
+    }
+    return __real_fstatat(dfd, path, sb, flags);
+}
+
 struct dirent *__wrap_readdir(DIR *d)
 {
     if (readdir_fail_at > 0 && --readdir_fail_at == 0) { errno = EIO; return NULL; }
@@ -99,6 +118,8 @@ static void no_faults(void)
     readdir_fail_at = 0;
     read_fail_at = 0;
     open_features_errno = 0;
+    readlinkat_errno = 0;
+    fstatat_gen_errno = 0;
     rename_fail_to = NULL;
 }
 
@@ -376,6 +397,7 @@ static void test_rollback_with_broken_current(void)
     commit(ALL);
     link_current("generations/9");
     CHECK_EQ(pkos_gen_rollback(st, cat, &id, err, sizeof err), -1);
+    CHECK(strstr(err, "현재 세대 링크가 손상되었습니다") != NULL);
     CHECK_EQ(id, 4);
     rm_rf(st);
 }
@@ -668,6 +690,62 @@ static void test_open_error_is_error(void)
     rm_rf(st);
 }
 
+static void sym(const char *target, const char *rel)
+{
+    char p[PATH_MAX + 64];
+    snprintf(p, sizeof p, "%s/%s", st, rel);
+    if (symlink(target, p) != 0) { perror(p); abort(); }
+}
+
+/* The store holds no symlinks except `current`: a generation entry or its
+ * features file that is a symlink is invalid everywhere (read, valid, switch,
+ * rollback), matching pkos_gen_current, which refuses a symlinked target. */
+static void test_symlinked_generation_is_invalid(void)
+{
+    unsigned id = 31;
+    pkos_set s = 0x55;
+    new_state();
+    commit(CORE_LOG);                                   /* 1 */
+    sym("1", "generations/2");                          /* entry is a symlink */
+    mk("generations/3");
+    sym("../1/features", "generations/3/features");     /* features is a symlink */
+    commit(ALL);                                        /* 4, current */
+    CHECK_EQ(pkos_gen_read(st, 2, cat, &s, err, sizeof err), 1);
+    CHECK_EQ(pkos_gen_read(st, 3, cat, &s, err, sizeof err), 1);
+    CHECK_EQ(s, 0x55);
+    CHECK_EQ(pkos_gen_valid(st, 2, cat, err, sizeof err), 1);
+    CHECK_EQ(pkos_gen_switch(st, 2, cat, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_switch(st, 3, cat, err, sizeof err), -1);
+    CHECK_EQ(cur(), 4);
+    CHECK_EQ(pkos_gen_rollback(st, cat, &id, err, sizeof err), 0);
+    CHECK_EQ(id, 1);
+    rm_rf(st);
+}
+
+/* A symlinked generations/ directory is a damaged store: an error everywhere,
+ * never silently followed. */
+static void test_symlinked_generations_dir_is_error(void)
+{
+    unsigned ids[4], id = 31;
+    pkos_set s = 0x55;
+    char a[PATH_MAX + 64], b[PATH_MAX + 64];
+    new_state();
+    commit(CORE_LOG);
+    snprintf(a, sizeof a, "%s/generations", st);
+    snprintf(b, sizeof b, "%s/real", st);
+    if (rename(a, b) != 0) abort();
+    sym("real", "generations");
+    CHECK_EQ(pkos_gen_list(st, ids, 4, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_read(st, 1, cat, &s, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_current(st, &id, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_latest_valid(st, cat, &id, err, sizeof err), -1);
+    CHECK_EQ(pkos_gen_commit(st, cat, ALL, &id, err, sizeof err), -1);
+    CHECK_EQ(s, 0x55);
+    CHECK_EQ(id, 31);
+    CHECK(!exists("real/2"));
+    rm_rf(st);
+}
+
 /* An I/O error while judging a candidate must stop rollback, not make it skip
  * to an older generation as if the candidate were invalid. */
 static void test_rollback_io_error_does_not_skip(void)
@@ -710,8 +788,8 @@ static void expect_current_error(void (*setup)(void), const char *what)
     new_state();
     commit(CORE_LOG);
     setup();
-    if (pkos_gen_current(st, &id, err, sizeof err) != -1 || id != 55)
-        fprintf(stderr, "  accepted bad current: %s\n", what), check_failures++;
+    if (pkos_gen_current(st, &id, err, sizeof err) != 2 || id != 55)
+        fprintf(stderr, "  bad current not reported as broken (2): %s\n", what), check_failures++;
     rm_rf(st);
 }
 
@@ -722,6 +800,9 @@ static void cur_escape(void) { link_current("../generations/1"); }
 static void cur_absolute(void) { char t[PATH_MAX + 64]; snprintf(t, sizeof t, "%s/generations/1", st); link_current(t); }
 /* Same length as "generations/", so only the prefix comparison can reject it. */
 static void cur_other_dir(void) { mk("Generations"); mk("Generations/1"); link_current("Generations/1"); }
+static void cur_target_is_file(void) { put("generations/5", "core\n"); link_current("generations/5"); }
+static void cur_target_is_symlink(void) { char p[PATH_MAX + 64]; snprintf(p, sizeof p, "%s/generations/6", st); if (symlink("1", p) != 0) abort(); link_current("generations/6"); }
+static void cur_no_generations_dir(void) { char p[PATH_MAX + 64]; snprintf(p, sizeof p, "%s/generations", st); rm_rf(p); }
 static void cur_dangling(void) { link_current("generations/9"); }
 static void cur_long(void) { static char t[600]; memset(t, 'g', 599); t[599] = '\0'; link_current(t); }
 
@@ -734,7 +815,32 @@ static void test_current_rejects_malformed(void)
     expect_current_error(cur_absolute, "absolute path");
     expect_current_error(cur_other_dir, "other directory with same-length prefix");
     expect_current_error(cur_dangling, "dangling");
+    expect_current_error(cur_no_generations_dir, "generations directory missing");
     expect_current_error(cur_long, "long target");
+    expect_current_error(cur_target_is_file, "target is a regular file");
+    expect_current_error(cur_target_is_symlink, "target is a symlink");
+}
+
+/* I/O errors while reading the link are errors (-1), not "broken" (2): the
+ * boot fallback rewrites current only for 2. */
+static void test_current_io_error_is_error(void)
+{
+    unsigned id = 55;
+    new_state();
+    commit(CORE_LOG);
+    readlinkat_errno = EIO;
+    CHECK_EQ(pkos_gen_current(st, &id, err, sizeof err), -1);
+    CHECK(strstr(err, strerror(EIO)) != NULL);
+    no_faults();
+    fstatat_gen_errno = EIO;
+    CHECK_EQ(pkos_gen_current(st, &id, err, sizeof err), -1);
+    no_faults();
+    readlinkat_errno = EIO;
+    CHECK_EQ(pkos_gen_rollback(st, cat, &id, err, sizeof err), -1);
+    no_faults();
+    CHECK_EQ(id, 55);
+    CHECK_EQ(cur(), 1);
+    rm_rf(st);
 }
 
 /* ---- fault injection ----------------------------------------------------- */
@@ -1004,10 +1110,13 @@ int main(void)
     RUN(test_read_broken_entry_is_invalid);
     RUN(test_id_zero_rejected_everywhere);
     RUN(test_read_io_error_is_error);
+    RUN(test_symlinked_generation_is_invalid);
+    RUN(test_symlinked_generations_dir_is_error);
     RUN(test_open_error_is_error);
     RUN(test_rollback_io_error_does_not_skip);
     RUN(test_latest_valid_io_error_does_not_skip);
     RUN(test_current_rejects_malformed);
+    RUN(test_current_io_error_is_error);
     RUN(test_commit_survives_short_writes);
     RUN(test_commit_write_error);
     RUN(test_commit_fsync_error);
