@@ -105,7 +105,7 @@ static int parse_bool(struct span s, int *out)
 static int parse_uint(struct span s, unsigned long long max, unsigned long long *out)
 {
     unsigned long long v = 0;
-    if (s.n == 0)
+    if (s.n == 0 || (s.n > 1 && s.p[0] == '0'))   /* canonical form: no leading zeros */
         return -1;
     for (size_t i = 0; i < s.n; i++) {
         if (s.p[i] < '0' || s.p[i] > '9')
@@ -198,6 +198,13 @@ static int parse_list(struct span s, enum list_kind kind, char *dst, size_t item
             *why = kind == L_NAME ? "invalid name in list"
                  : kind == L_IFACE ? "invalid interface in list" : "invalid path in list";
             return -1;
+        }
+        for (int j = 0; j < n; j++) {
+            const char *prev = dst + (size_t)j * item_size;
+            if (strlen(prev) == item.n && memcmp(prev, item.p, item.n) == 0) {
+                *why = "duplicate list item";
+                return -1;
+            }
         }
         copy_span(dst + (size_t)n * item_size, item_size, item);
         n++;
