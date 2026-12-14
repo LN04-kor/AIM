@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "manifest.h"
+#include "util.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -365,20 +366,22 @@ int pkos_manifest_parse(const char *buf, size_t len, struct pkos_manifest *out,
     return 0;
 }
 
-int pkos_manifest_load(const char *path, struct pkos_manifest *out, char *err, size_t errlen)
+int pkos_manifest_loadat(int dirfd, const char *name, struct pkos_manifest *out,
+                         char *err, size_t errlen)
 {
-    char buf[FILE_MAX + 1];
+    char buf[FILE_MAX + 1], shortbuf[PKOS_SHORT_PATH + 1];
+    const char *shown = pkos_short_path(name, shortbuf, sizeof shortbuf);
     size_t len = 0;
     /* O_NONBLOCK: opening a FIFO must not block waiting for a writer. Only
      * regular files are manifests (FIFOs, devices and directories are refused). */
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
     struct stat st;
 
     if (fd < 0)
-        return fail(err, errlen, 0, "%s: %s", path, strerror(errno));
+        return fail(err, errlen, 0, "%s: %s", shown, strerror(errno));
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
-        return fail(err, errlen, 0, "%s: not a regular file", path);
+        return fail(err, errlen, 0, "%s: not a regular file", shown);
     }
     while (len < sizeof buf) {
         ssize_t r = read(fd, buf + len, sizeof buf - len);
@@ -387,7 +390,7 @@ int pkos_manifest_load(const char *path, struct pkos_manifest *out, char *err, s
                 continue;
             int e = errno;
             close(fd);
-            return fail(err, errlen, 0, "%s: %s", path, strerror(e));
+            return fail(err, errlen, 0, "%s: %s", shown, strerror(e));
         }
         if (r == 0)
             break;
@@ -395,4 +398,9 @@ int pkos_manifest_load(const char *path, struct pkos_manifest *out, char *err, s
     }
     close(fd);
     return pkos_manifest_parse(buf, len, out, err, errlen);
+}
+
+int pkos_manifest_load(const char *path, struct pkos_manifest *out, char *err, size_t errlen)
+{
+    return pkos_manifest_loadat(AT_FDCWD, path, out, err, errlen);
 }

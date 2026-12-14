@@ -28,5 +28,7 @@ struct pkos_manifest {
 /* 0 on success, -1 on error; err receives "line N: <reason>". */
 int pkos_manifest_parse(const char *buf, size_t len, struct pkos_manifest *out, char *err, size_t errlen);
 int pkos_manifest_load(const char *path, struct pkos_manifest *out, char *err, size_t errlen);
+/* Like pkos_manifest_load, relative to an open directory (openat semantics). */
+int pkos_manifest_loadat(int dirfd, const char *name, struct pkos_manifest *out, char *err, size_t errlen);
 
 #endif

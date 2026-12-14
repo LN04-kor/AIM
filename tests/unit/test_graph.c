@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include <dirent.h>
+#include <limits.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -255,6 +256,100 @@ static void test_catalog_readdir_error_with_valid_partial_listing(void)
     CHECK_EQ(r, -1);
     CHECK(strstr(err, "/features") != NULL);
     CHECK(strstr(err, strerror(EIO)) != NULL);
+}
+
+/* Creates base/<segments of 'd'> so that the final path has exactly `len` bytes. */
+static void make_long_dir(char *out, size_t cap, const char *base, size_t len)
+{
+    size_t n = (size_t)snprintf(out, cap, "%s", base);
+    while (n < len) {
+        size_t seg = len - n - 1;          /* "/" + name */
+        if (seg > 200) seg = 200;
+        if (seg == 0) { seg = 1; }
+        out[n++] = '/';
+        memset(out + n, 'd', seg);
+        n += seg;
+        out[n] = '\0';
+        if (mkdir(out, 0755) != 0) { perror("mkdir long"); abort(); }
+    }
+}
+
+static void write_at(const char *dir, const char *rel, const char *text)
+{
+    char path[PATH_MAX + 64];
+    snprintf(path, sizeof path, "%s/%s", dir, rel);
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); abort(); }
+    fputs(text, f);
+    fclose(f);
+}
+
+static void mkdir_at(const char *dir, const char *rel)
+{
+    char path[PATH_MAX + 64];
+    snprintf(path, sizeof path, "%s/%s", dir, rel);
+    if (mkdir(path, 0755) != 0) { perror(path); abort(); }
+}
+
+static void rm_rf(const char *dir)
+{
+    char cmd[64];
+    snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+    if (system(cmd) != 0) abort();
+}
+
+static void small_catalog_at(const char *dir)
+{
+    mkdir_at(dir, "components");
+    mkdir_at(dir, "features");
+    write_at(dir, "components/real.comp", "kind = component\nname = real\nversion = 1\nexec = /x\n");
+    write_at(dir, "features/realf.feat", "kind = feature\nname = realf\ntitle = R\ncomponents = real\n");
+}
+
+static void test_catalog_long_path_loads_correctly(void)
+{
+    static char dir[PATH_MAX];
+    char base[] = "/tmp/pkos-long-XXXXXX";
+    if (!mkdtemp(base)) abort();
+    make_long_dir(dir, sizeof dir, base, 700);
+    small_catalog_at(dir);
+    err[0] = '\0';
+    CHECK_EQ(pkos_catalog_load(dir, cat, err, sizeof err), 0);
+    CHECK_EQ(cat->n_comp, 1);
+    CHECK_STREQ(cat->comp[0].name, "real");
+    rm_rf(base);
+}
+
+static void test_catalog_long_path_never_reads_truncated_path(void)
+{
+    /* Choose the length so that "<dir>/components" cut at 511 bytes ends in
+     * "<dir>/compo", and plant a decoy catalog there. A loader that truncates
+     * paths would read the decoy; a correct one reads the real files. */
+    static char dir[PATH_MAX];
+    char base[] = "/tmp/pkos-trunc-XXXXXX";
+    if (!mkdtemp(base)) abort();
+    make_long_dir(dir, sizeof dir, base, 511 - strlen("/compo"));
+    small_catalog_at(dir);
+    mkdir_at(dir, "compo");
+    write_at(dir, "compo/decoy.comp", "kind = component\nname = decoy\nversion = 1\nexec = /x\n");
+    mkdir_at(dir, "featu");
+    write_at(dir, "featu/decoyf.feat", "kind = feature\nname = decoyf\ntitle = D\ncomponents = decoy\n");
+    err[0] = '\0';
+    CHECK_EQ(pkos_catalog_load(dir, cat, err, sizeof err), 0);
+    CHECK_EQ(cat->n_comp, 1);
+    CHECK_STREQ(cat->comp[0].name, "real");
+    CHECK_STREQ(cat->feat[0].name, "realf");
+    rm_rf(base);
+}
+
+static void test_catalog_path_over_kernel_limit_is_an_error(void)
+{
+    static char dir[PATH_MAX + 512];
+    memset(dir, 'x', PATH_MAX + 100);
+    dir[0] = '/';
+    dir[PATH_MAX + 100] = '\0';
+    CHECK_EQ(pkos_catalog_load(dir, cat, err, sizeof err), -1);
+    CHECK(strstr(err, strerror(ENAMETOOLONG)) != NULL);
 }
 
 static void test_catalog_rejects_duplicate_provider(void)
@@ -764,6 +859,9 @@ int main(void)
     RUN(test_catalog_readdir_error_is_an_error);
     RUN(test_catalog_readdir_error_in_features_dir);
     RUN(test_catalog_readdir_error_with_valid_partial_listing);
+    RUN(test_catalog_long_path_loads_correctly);
+    RUN(test_catalog_long_path_never_reads_truncated_path);
+    RUN(test_catalog_path_over_kernel_limit_is_an_error);
     RUN(test_catalog_rejects_duplicate_provider);
     RUN(test_catalog_rejects_orphan_component);
     RUN(test_catalog_rejects_component_in_two_features);

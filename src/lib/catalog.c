@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "catalog.h"
 #include "graph.h"
+#include "util.h"
 
 #include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -33,20 +36,29 @@ static int cmp_stems(const void *a, const void *b)
     return (nx > ny) - (nx < ny);
 }
 
-/* Reads every "<stem><ext>" file in dir/sub, sorted by name. */
-static int load_kind(const char *dir, const char *sub, const char *ext, enum pkos_kind kind,
-                     struct pkos_manifest *arr, int *count, char *err, size_t errlen)
+/* Reads every "<stem><ext>" file in <root>/<sub>, sorted by name. Paths are
+ * never concatenated for file system access (openat from `rootfd`), so long
+ * paths cannot be silently truncated; `dir` is used for messages only. */
+static int load_kind(int rootfd, const char *dir, const char *sub, const char *ext,
+                     enum pkos_kind kind, struct pkos_manifest *arr, int *count,
+                     char *err, size_t errlen)
 {
-    char path[PKOS_PATH_MAX * 2];
+    char shortbuf[PKOS_SHORT_PATH + 1];
+    const char *shown = pkos_short_path(dir, shortbuf, sizeof shortbuf);
     char *names[PKOS_CATALOG_MAX + 1];
     int n = 0, rc = -1;
     size_t extlen = strlen(ext);
     struct dirent *de;
 
-    snprintf(path, sizeof path, "%s/%s", dir, sub);
-    DIR *d = opendir(path);
-    if (!d)
-        return fail(err, errlen, "%s: %s", path, strerror(errno));
+    int subfd = openat(rootfd, sub, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (subfd < 0)
+        return fail(err, errlen, "%s/%s: %s", shown, sub, strerror(errno));
+    DIR *d = fdopendir(subfd);
+    if (!d) {
+        int e = errno;
+        close(subfd);
+        return fail(err, errlen, "%s/%s: %s", shown, sub, strerror(e));
+    }
 
     /* readdir() returns NULL both at the end and on error; only errno tells
      * them apart, so clear it before every call and check it afterwards. */
@@ -54,7 +66,7 @@ static int load_kind(const char *dir, const char *sub, const char *ext, enum pko
         errno = 0;
         if ((de = readdir(d)) == NULL) {
             if (errno != 0) {
-                fail(err, errlen, "%s: %s", path, strerror(errno));
+                fail(err, errlen, "%s/%s: %s", shown, sub, strerror(errno));
                 goto out;
             }
             break;
@@ -63,11 +75,11 @@ static int load_kind(const char *dir, const char *sub, const char *ext, enum pko
         if (de->d_name[0] == '.' || len <= extlen || strcmp(de->d_name + len - extlen, ext) != 0)
             continue;
         if (n == PKOS_CATALOG_MAX) {
-            fail(err, errlen, "%s: more than %d manifests", path, PKOS_CATALOG_MAX);
+            fail(err, errlen, "%s/%s: more than %d manifests", shown, sub, PKOS_CATALOG_MAX);
             goto out;
         }
         if (!(names[n] = strdup(de->d_name))) {
-            fail(err, errlen, "%s: out of memory", path);
+            fail(err, errlen, "%s/%s: out of memory", shown, sub);
             goto out;
         }
         n++;
@@ -77,18 +89,18 @@ static int load_kind(const char *dir, const char *sub, const char *ext, enum pko
     for (int i = 0; i < n; i++) {
         char merr[256];
         size_t stem = strlen(names[i]) - extlen;
-        snprintf(path, sizeof path, "%s/%s/%s", dir, sub, names[i]);
-        if (pkos_manifest_load(path, &arr[i], merr, sizeof merr) != 0) {
-            fail(err, errlen, "%s: %s", path, merr);
+        if (pkos_manifest_loadat(dirfd(d), names[i], &arr[i], merr, sizeof merr) != 0) {
+            fail(err, errlen, "%s/%s/%s: %s", shown, sub, names[i], merr);
             goto out;
         }
         if (arr[i].kind != kind) {
-            fail(err, errlen, "%s: kind must be '%s'", path,
+            fail(err, errlen, "%s/%s/%s: kind must be '%s'", shown, sub, names[i],
                  kind == PKOS_KIND_COMPONENT ? "component" : "feature");
             goto out;
         }
         if (strlen(arr[i].name) != stem || strncmp(arr[i].name, names[i], stem) != 0) {
-            fail(err, errlen, "%s: name '%s' does not match file name", path, arr[i].name);
+            fail(err, errlen, "%s/%s/%s: name '%s' does not match file name", shown, sub, names[i],
+                 arr[i].name);
             goto out;
         }
     }
@@ -97,7 +109,7 @@ static int load_kind(const char *dir, const char *sub, const char *ext, enum pko
 out:
     for (int i = 0; i < n; i++)
         free(names[i]);
-    closedir(d);
+    closedir(d);   /* also closes subfd */
     return rc;
 }
 
@@ -140,16 +152,26 @@ int pkos_catalog_load(const char *system_dir, struct pkos_catalog *cat, char *er
     struct pkos_catalog *tmp = calloc(1, sizeof *tmp);
     int rc = -1;
 
+    char shortbuf[PKOS_SHORT_PATH + 1];
+
     if (!tmp)
         return fail(err, errlen, "out of memory");
-    if (load_kind(system_dir, "components", ".comp", PKOS_KIND_COMPONENT, tmp->comp, &tmp->n_comp,
-                  err, errlen) == 0 &&
-        load_kind(system_dir, "features", ".feat", PKOS_KIND_FEATURE, tmp->feat, &tmp->n_feat,
-                  err, errlen) == 0 &&
+    int rootfd = open(system_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (rootfd < 0) {
+        int e = errno;
+        free(tmp);
+        return fail(err, errlen, "%s: %s", pkos_short_path(system_dir, shortbuf, sizeof shortbuf),
+                    strerror(e));
+    }
+    if (load_kind(rootfd, system_dir, "components", ".comp", PKOS_KIND_COMPONENT, tmp->comp,
+                  &tmp->n_comp, err, errlen) == 0 &&
+        load_kind(rootfd, system_dir, "features", ".feat", PKOS_KIND_FEATURE, tmp->feat,
+                  &tmp->n_feat, err, errlen) == 0 &&
         validate(tmp, err, errlen) == 0) {
         memcpy(cat, tmp, sizeof *cat);
         rc = 0;
     }
+    close(rootfd);
     free(tmp);
     return rc;
 }
