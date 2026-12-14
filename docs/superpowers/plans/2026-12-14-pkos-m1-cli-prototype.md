@@ -303,11 +303,14 @@ int pkos_gen_latest_valid(const char *state_dir, const struct pkos_catalog *, un
 #define PKOS_MSG_HDR 8
 #define PKOS_TLV_MAX 16
 enum pkos_msg_type { REGISTER=1, UNREGISTER=2, CONNECT=3, CONNECT_OK=4, DENIED=5, INCOMING=6,
-                     RECONCILE=7, RESULT=8, STATUS=9, APP_BASE=100 };   /* 0, 10..99 예약 */
-enum pkos_tag { NAME=1, IFACE=2, REASON=3, PEER=4, TEXT=5 };
+                     RECONCILE=7, RESULT=8, STATUS=9, STATUS_ITEM=10, STATUS_END=11,
+                     APP_BASE=100 };   /* 0, 12..99 예약 */
+enum pkos_tag { NAME=1, IFACE=2, REASON=3, PEER=4, TEXT=5, STATE=6, COUNT=7 };
+enum pkos_state { RUNNING=1, STOPPED=2, FAILED=3 };   /* STATE 값. supervisor도 이 enum을 쓴다 */
 enum pkos_deny { NOT_DECLARED=1, NO_PROVIDER=2, MALFORMED=3 };
 void pkos_msg_init(struct pkos_msg *, uint16_t type);
 int  pkos_msg_put_str/put_u32(...);   /* tag 0, 중복 tag, 17번째, 공간 부족이면 -1(메시지 불변) */
+int  pkos_msg_put_text_fit(...);      /* 남은 공간에 맞게 UTF-8 문자 경계에서 자름. 0 전부, 1 잘림, -1 불변 */
 int  pkos_msg_get_str(...);           /* 없음, NUL 포함, dst 부족이면 -1(dst 불변) */
 int  pkos_msg_get_text(...);          /* get_str + TEXT 규칙(UTF-8, LF/TAB 외 제어 문자 금지) */
 int  pkos_msg_get_u32(...);           /* 없음, 길이 ≠ 4면 -1 */
@@ -324,7 +327,7 @@ int  pkos_msg_recv(int sock, struct pkos_msg *, int *fd_out);
   - 중복 tag, tag 0, type 0, 예약 type 10~99는 잘못된 메시지다.
   - `pkos_msg_get_text` 추가: 다른 부품이 보낸 텍스트를 터미널에 찍기 전에 검사한다.
 
-- [x] **Step 1: 실패하는 테스트 작성** — `tests/unit/test_proto.c`(24개)
+- [x] **Step 1: 실패하는 테스트 작성** — `tests/unit/test_proto.c`(28개: STATUS_ITEM/END 스키마, 시스템 메시지 크기 상한, `put_text_fit`, 64부품 STATUS 스트림 포함)
   - 정해진 바이트열(골든) 왕복, 모든 시스템 스키마의 정상형 왕복
   - 프레이밍 거부: 헤더 0~7바이트(정확한 크기 힙 버퍼로 과다 읽기 검출), 버전 0/2, type 0/10/99, body_len 불일치(크게, 작게, TLV 경계에서 짧게), TLV 헤더 잘림, TLV 넘침, tag 0, 중복 tag, 17개 TLV, 4096/4097 경계, 16개 TLV
   - 스키마 거부: 필수 tag 누락, 허용되지 않은 tag, 잘못된 IFACE/NAME/PEER, REASON 3·5바이트와 범위 밖 값, TEXT의 ESC·CR·잘못된 UTF-8·C1·NUL
@@ -442,7 +445,6 @@ pid_t pkos_sandbox_spawn(const struct pkos_manifest *, const struct pkos_sandbox
     /* fork → (enabled면 격리 적용) → fd 3 = broker_fd → execve(root + exec).
        Task 7 구현은 격리 없이 fork + dup2 + execve만 한다 */
 /* supervisor.h */
-enum pkos_comp_state { PKOS_STOPPED, PKOS_RUNNING, PKOS_FAILED };
 struct pkos_supervisor;
 struct pkos_supervisor *pkos_sup_new(const struct pkos_catalog *, const char *root, int sandbox, int broker_ctl);
 int  pkos_sup_reconcile(struct pkos_supervisor *, pkos_set target_features);
@@ -453,8 +455,10 @@ int  pkos_sup_reconcile(struct pkos_supervisor *, pkos_set target_features);
 void pkos_sup_on_child_exit(struct pkos_supervisor *, pid_t, int status);
     /* 대상 집합에 있는 부품이면 재시작. 10초 창 안에서 3회를 넘기면 FAILED로 표시하고
        "pkos-init: <name> failed" 로그 */
-int  pkos_sup_status(const struct pkos_supervisor *, char *buf, size_t len);
-    /* 부품마다 한 줄 "<name> running|stopped|failed" */
+int  pkos_sup_count(const struct pkos_supervisor *);   /* 카탈로그 부품 수 */
+int  pkos_sup_entry(const struct pkos_supervisor *, int i, const char **name, enum pkos_state *st);
+    /* i번째 부품(카탈로그 순서). 범위 밖이면 -1. 고정 크기 텍스트 버퍼를 쓰지 않는다:
+       목록은 STATUS_ITEM으로 항목마다 보낸다(protocol.md §4.1) */
 ```
 - **`pkos-init` 실행:** `pkos-init [--root DIR] [--sandbox on|off]`. 기본값은 `--root /`, `--sandbox on`.
   - PID 1이면 `/proc`, `/sys`, `/sys/fs/cgroup`(cgroup2), `/dev`(devtmpfs), `/run`(tmpfs)을 마운트한다.
@@ -473,15 +477,17 @@ int  pkos_sup_status(const struct pkos_supervisor *, char *buf, size_t len);
     7. PID 1이면 `/bin/sh`를 `/dev/console`에서 실행하고, 종료되면 다시 띄운다.
   - **이벤트 루프:** signalfd(SIGCHLD, SIGTERM)와 제어 소켓을 poll한다.
   - **제어 메시지:**
-    - `RECONCILE` → 현재 세대를 다시 읽고 재조정한 뒤 `RESULT{TEXT="ok generation <n>"}`로 응답한다. 실패하면 `TEXT="error: ..."`를 보낸다.
-    - `STATUS` → `RESULT{TEXT=pkos_sup_status 출력}`
+    - `RECONCILE` → 현재 세대를 다시 읽고 재조정한 뒤 `RESULT{TEXT="ok generation <n>"}`로 응답한다. 실패하면 `TEXT="error: ..."`를 `pkos_msg_put_text_fit`으로 넣는다(길면 문자 경계에서 잘림).
+    - `STATUS` → `pkos_sup_entry`로 부품마다 `STATUS_ITEM{NAME, STATE}`, 마지막에 `STATUS_END{COUNT}`(protocol.md §6.2).
+    - 제어 클라이언트 소켓은 non-blocking. 응답 송신이 실패하면(`EAGAIN`, `EPIPE` 등) 그 클라이언트만 닫고 계속한다. 응답을 다 보내기 전에는 같은 연결의 다음 요청을 읽지 않는다.
   - 호스트 모드(PID 1이 아닐 때)는 SIGTERM을 받으면 모든 부품과 broker를 정리하고 종료 코드 0으로 끝난다.
   - 부품이 시작될 때마다 `pkos-init: started <name> in <ms> ms`를 로그로 남긴다. 측정 구간은 spawn 호출부터 fork 반환까지다.
 - **호스트 테스트 준비:** 임시 루트에 `pkos/system`(데모 카탈로그 복사), `pkos/bin`(build/bin의 부품 복사), `pkos/state`, `run/pkos`를 만든다.
 
 - [ ] **Step 1: 실패하는 테스트 작성** — `tests/integration/test_host.py` (unittest, subprocess, select. 출력 대기 헬퍼의 기본 타임아웃은 10초)
   - `test_boot_default`: init 시작 → `pkos-init: ready generation 1`, `logd: [clockd] clockd started`, `probe: time.now@1 OK`, `probe: log.write@1 DENIED 1` 출력 확인
-  - `test_status`: 제어 소켓에 STATUS를 보냄 → `logd running`, `clockd running`, `probe running`. 소켓 클라이언트는 Python `socket.AF_UNIX, SOCK_SEQPACKET`으로 와이어 형식을 직접 작성한다.
+  - `test_status`: 제어 소켓에 STATUS를 보냄 → `STATUS_ITEM`이 카탈로그 순서로 `clockd`/`logd`/`probe` 모두 running, 이어서 `STATUS_END{COUNT=3}`. 소켓 클라이언트는 Python `socket.AF_UNIX, SOCK_SEQPACKET`으로 와이어 형식을 직접 작성·해석한다(codec을 쓰지 않는 독립 구현).
+  - `test_status_client_gone`: STATUS를 보내자마자 연결을 닫는 클라이언트 10개 → init이 살아 있고, 다음 STATUS에 정상 응답
   - `test_reconcile_new_generation`: 세대 2를 `{core, logging}`으로 직접 커밋하는 헬퍼(정규 형식 `core\nlogging\n` 파일 쓰기 + 심볼릭 링크)를 쓴 뒤 RECONCILE → STATUS에서 `clockd stopped`, `probe stopped`
   - `test_invalid_generation_fallback` (Review Focus 3번): 세대 2 파일에 `bogus`를 쓰고 current를 2로 바꾼 뒤 init 시작 → `generation 2 invalid, using 1`. 세대 디렉터리는 헬퍼가 직접 만든다(`pkos_gen_switch`는 무효 세대로 전환하지 않으므로)
   - `test_crash_loop_marked_failed` (Review Focus 4번): `tests/fixtures/catalog-crash`(부품 `ghost`의 exec가 존재하지 않음, 기능 `ghost`가 기본 활성) → 12초 안에 `pkos-init: ghost failed`. 이후 STATUS 응답에 `ghost failed`가 있고 init 프로세스는 살아 있음
@@ -514,7 +520,8 @@ int  pkos_sup_status(const struct pkos_supervisor *, char *buf, size_t len);
   - 확인 프롬프트: `계속할까요? [y/N] `. `-y`가 없고 stdin이 tty가 아니면 `취소됨`을 출력하고 종료 코드 1로 끝난다. tty에서 y가 아닌 답을 받아도 `취소됨`과 종료 코드 1이다.
   - 적용 성공: 세대를 커밋하고 `적용됨: 세대 <n>`을 출력한 뒤 init에 RECONCILE을 보낸다.
   - `pkos rollback` → `롤백됨: 세대 <n>` 출력 후 RECONCILE. 이전 세대가 없으면 `오류: 되돌릴 이전 세대가 없습니다`, 종료 코드 1.
-  - `pkos status` → `세대: <n>`, 이어서 `기능: a, b, ...`, 이어서 init STATUS 응답을 그대로 출력한다.
+  - `pkos status` → `세대: <n>`, 이어서 `기능: a, b, ...`, 이어서 `STATUS_ITEM`마다 `<name> running|stopped|failed` 한 줄.
+    - 응답 검증(protocol.md §6.2): COUNT 불일치, 이름 순서 위반·중복, `STATUS_END` 전 연결 종료, 다른 type이면 부품 줄을 하나도 출력하지 않고 `오류: init 상태 응답이 올바르지 않습니다`, 종료 코드 1.
   - init 소켓에 연결할 수 없으면 `경고: init에 연결할 수 없어 다음 부팅 때 적용됩니다`를 출력한다(종료 코드 0).
   - graph 오류는 `오류: <graph err>`를 출력하고 종료 코드 1로 끝낸다.
   - generation API가 -1을 돌려주면 `오류: <err>`를 출력하고 종료 코드 1로 끝낸다. commit/rollback 오류 뒤에는 `pkos_gen_current`를 다시 읽어, 세대가 바뀌었으면(fsync 예외) `경고: 세대 <n>이(가) 적용되었지만 디스크 기록이 확인되지 않았습니다`도 출력한다.
@@ -526,6 +533,7 @@ int  pkos_sup_status(const struct pkos_supervisor *, char *buf, size_t len);
   - `test_cli_remove_locked`: `feature remove core -y` → 종료 코드 1, `오류: 'core' 기능은 잠겨 있어 제거할 수 없습니다`
   - `test_cli_noninteractive_cancel` (Review Focus 5번): stdin=DEVNULL로 `feature remove logging`(`-y` 없음) → 종료 코드 1, `취소됨`, 세대 1 유지, 2초 안에 종료
   - `test_cli_add_closure`: logging 제거 후 `feature add diagnostics -y` → `다음 기능도 함께 추가됩니다: logging, time`, init 출력에 `probe: time.now@1 OK`가 다시 나타남
+  - `test_cli_status_rejects_bad_response`: init 대신 Python 가짜 서버를 `run/pkos/init.sock`에 띄워 (a) COUNT 불일치, (b) 이름 역순, (c) `STATUS_END` 전 종료를 각각 응답 → 매번 종료 코드 1, `오류: init 상태 응답이 올바르지 않습니다`, 부품 줄 출력 없음
   - `test_cli_rollback`: 제거 후 `rollback` → `롤백됨: 세대 1`, status에서 `clockd running`
 - [ ] **Step 2: 실패 확인** — `make test-host` / Expected: FAIL(`pkos` 없음)
 - [ ] **Step 3: CLI 구현**

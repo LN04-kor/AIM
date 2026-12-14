@@ -73,6 +73,26 @@ static void test_golden_denied_u32(void)
     CHECK_EQ(v, 2);
 }
 
+/* docs/protocol.md §8, third example. */
+static void test_golden_status_item(void)
+{
+    static const uint8_t want[] = {
+        0x01, 0x00, 0x0a, 0x00, 0x10, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x04, 0x00, 0x6c, 0x6f, 0x67, 0x64,
+        0x06, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00,
+    };
+    uint8_t out[64];
+    uint32_t v = 0;
+    pkos_msg_init(&m, PKOS_MSG_STATUS_ITEM);
+    CHECK_EQ(pkos_msg_put_str(&m, PKOS_TAG_NAME, "logd"), 0);
+    CHECK_EQ(pkos_msg_put_u32(&m, PKOS_TAG_STATE, PKOS_STATE_RUNNING), 0);
+    CHECK_EQ(pkos_msg_encode(&m, out, sizeof out), (ssize_t)sizeof want);
+    CHECK(memcmp(out, want, sizeof want) == 0);
+    CHECK_EQ(pkos_msg_decode(want, sizeof want, &m2), 0);
+    CHECK_EQ(pkos_msg_get_u32(&m2, PKOS_TAG_STATE, &v), 0);
+    CHECK_EQ(v, PKOS_STATE_RUNNING);
+}
+
 /* Every system message in its documented shape decodes and re-encodes to the
  * same bytes. */
 static void test_system_schemas_accepted(void)
@@ -98,6 +118,10 @@ static void test_system_schemas_accepted(void)
     OK((hdr(&r, 1, 8), tlvs(&r, 5, "오류:\t한글")));
     OK((hdr(&r, 1, 8), tlvs(&r, 5, "")));
     OK((hdr(&r, 1, 9)));
+    OK((hdr(&r, 1, 10), tlvs(&r, 1, "logd"), tlvu(&r, 6, 1)));
+    OK((hdr(&r, 1, 10), tlvu(&r, 6, 3), tlvs(&r, 1, "clockd")));   /* order is free */
+    OK((hdr(&r, 1, 11), tlvu(&r, 7, 0)));
+    OK((hdr(&r, 1, 11), tlvu(&r, 7, 64)));
     OK((hdr(&r, 1, 100)));
     OK((hdr(&r, 1, 65535), tlvs(&r, 7, "x"), tlv(&r, 9, "\0\x01\xff", 3)));
 #undef OK
@@ -124,7 +148,7 @@ static void test_decode_rejects_framing(void)
     hdr(&r, 2, 7); fin(&r);                          expect_reject(&r, "version 2");
     hdr(&r, 0, 7); fin(&r);                          expect_reject(&r, "version 0");
     hdr(&r, 1, 0); fin(&r);                          expect_reject(&r, "type 0");
-    hdr(&r, 1, 10); fin(&r);                         expect_reject(&r, "reserved type 10");
+    hdr(&r, 1, 12); fin(&r);                         expect_reject(&r, "reserved type 12");
     hdr(&r, 1, 99); fin(&r);                         expect_reject(&r, "reserved type 99");
     hdr(&r, 1, 9); w16(&r, 0); fin(&r); r.b[4]++;    expect_reject(&r, "body_len larger than packet");
     hdr(&r, 1, 100); tlvs(&r, 5, "ab"); fin(&r); r.b[4]--;
@@ -187,6 +211,21 @@ static void test_decode_rejects_schema(void)
     hdr(&r, 1, 7); tlvs(&r, 5, "x"); fin(&r);                     expect_reject(&r, "RECONCILE with TLV");
     hdr(&r, 1, 9); tlvs(&r, 5, "x"); fin(&r);                     expect_reject(&r, "STATUS with TLV");
     hdr(&r, 1, 8); fin(&r);                                       expect_reject(&r, "RESULT without TEXT");
+    hdr(&r, 1, 10); tlvs(&r, 1, "logd"); fin(&r);                 expect_reject(&r, "STATUS_ITEM without STATE");
+    hdr(&r, 1, 10); tlvu(&r, 6, 1); fin(&r);                      expect_reject(&r, "STATUS_ITEM without NAME");
+    hdr(&r, 1, 10); tlvs(&r, 1, "logd"); tlvu(&r, 6, 0); fin(&r); expect_reject(&r, "STATE 0");
+    hdr(&r, 1, 10); tlvs(&r, 1, "logd"); tlvu(&r, 6, 4); fin(&r); expect_reject(&r, "STATE 4");
+    hdr(&r, 1, 10); tlvs(&r, 1, "logd"); tlv(&r, 6, "\1\0\0", 3); fin(&r);
+                                                                  expect_reject(&r, "STATE 3 bytes");
+    hdr(&r, 1, 10); tlvs(&r, 1, "logd"); tlv(&r, 6, "\1\0\0\0\0", 5); fin(&r);
+                                                                  expect_reject(&r, "STATE 5 bytes");
+    hdr(&r, 1, 10); tlvs(&r, 1, "Logd"); tlvu(&r, 6, 1); fin(&r); expect_reject(&r, "STATUS_ITEM bad NAME");
+    hdr(&r, 1, 10); tlvs(&r, 1, "logd"); tlvu(&r, 6, 1); tlvs(&r, 5, "x"); fin(&r);
+                                                                  expect_reject(&r, "STATUS_ITEM with TEXT");
+    hdr(&r, 1, 11); fin(&r);                                      expect_reject(&r, "STATUS_END without COUNT");
+    hdr(&r, 1, 11); tlv(&r, 7, "\1\0\0\0\0", 5); fin(&r);          expect_reject(&r, "COUNT 5 bytes");
+    hdr(&r, 1, 11); tlvu(&r, 7, 1); tlvs(&r, 1, "logd"); fin(&r); expect_reject(&r, "STATUS_END with NAME");
+    hdr(&r, 1, 7); tlvu(&r, 6, 1); fin(&r);                       expect_reject(&r, "STATE on RECONCILE");
     hdr(&r, 1, 8); tlvs(&r, 5, ctl); fin(&r);                     expect_reject(&r, "TEXT with ESC");
     hdr(&r, 1, 8); tlvs(&r, 5, "a\rb"); fin(&r);                  expect_reject(&r, "TEXT with CR");
     hdr(&r, 1, 8); tlvs(&r, 5, "\xc3\x28"); fin(&r);              expect_reject(&r, "TEXT invalid UTF-8");
@@ -293,6 +332,111 @@ static void test_encode_refuses_invalid(void)
     pkos_msg_put_str(&m, PKOS_TAG_IFACE, "a@1");
     CHECK_EQ(pkos_msg_encode(&m, out, 14), -1);                      /* needs 15 */
     CHECK_EQ(pkos_msg_encode(&m, out, 15), 15);
+}
+
+/* Every system message except RESULT has a bounded size: built with the
+ * longest legal values it still encodes (docs/protocol.md §4.1). */
+static const char NAME63[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static const char IFACE63[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@99";
+
+static void test_system_messages_bounded(void)
+{
+    uint8_t out[PKOS_MSG_MAX];
+    CHECK_EQ(strlen(NAME63), 63);
+    CHECK_EQ(strlen(IFACE63), 63);
+    struct { uint16_t type; uint16_t tag[2]; const char *s[2]; uint32_t u; uint16_t utag; size_t max; } c[] = {
+        { PKOS_MSG_REGISTER,    { PKOS_TAG_NAME },  { NAME63 },  0, 0, 8 + 67 },
+        { PKOS_MSG_UNREGISTER,  { PKOS_TAG_NAME },  { NAME63 },  0, 0, 8 + 67 },
+        { PKOS_MSG_CONNECT,     { PKOS_TAG_IFACE }, { IFACE63 }, 0, 0, 8 + 67 },
+        { PKOS_MSG_CONNECT_OK,  { PKOS_TAG_IFACE }, { IFACE63 }, 0, 0, 8 + 67 },
+        { PKOS_MSG_DENIED,      { PKOS_TAG_IFACE }, { IFACE63 }, 3, PKOS_TAG_REASON, 8 + 67 + 8 },
+        { PKOS_MSG_INCOMING,    { PKOS_TAG_IFACE, PKOS_TAG_PEER }, { IFACE63, NAME63 }, 0, 0, 8 + 67 + 67 },
+        { PKOS_MSG_RECONCILE,   { 0 }, { 0 }, 0, 0, 8 },
+        { PKOS_MSG_STATUS,      { 0 }, { 0 }, 0, 0, 8 },
+        { PKOS_MSG_STATUS_ITEM, { PKOS_TAG_NAME },  { NAME63 },  3, PKOS_TAG_STATE, 8 + 67 + 8 },
+        { PKOS_MSG_STATUS_END,  { 0 }, { 0 }, 0xffffffffu, PKOS_TAG_COUNT, 8 + 8 },
+    };
+    for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
+        pkos_msg_init(&m, c[i].type);
+        for (int k = 0; k < 2; k++)
+            if (c[i].tag[k])
+                CHECK_EQ(pkos_msg_put_str(&m, c[i].tag[k], c[i].s[k]), 0);
+        if (c[i].utag)
+            CHECK_EQ(pkos_msg_put_u32(&m, c[i].utag, c[i].u), 0);
+        ssize_t n = pkos_msg_encode(&m, out, sizeof out);
+        if (n != (ssize_t)c[i].max) {
+            fprintf(stderr, "  type %u: encoded %zd, expected %zu\n", c[i].type, n, c[i].max);
+            check_failures++;
+        }
+    }
+}
+
+/* put_text_fit cuts at a character boundary so RESULT never overflows. */
+static void test_put_text_fit(void)
+{
+    static char s[3 * PKOS_MSG_MAX];
+    char got[PKOS_MSG_MAX];
+    uint8_t out[PKOS_MSG_MAX];
+    struct pkos_msg before;
+
+    strcpy(s, "error: ");
+    for (size_t i = strlen(s); i + 3 < sizeof s; i += 3)
+        memcpy(s + i, "\xea\xb0\x80", 3), s[i + 3] = '\0';      /* U+AC00, 3 bytes */
+    pkos_msg_init(&m, PKOS_MSG_RESULT);
+    CHECK_EQ(pkos_msg_put_text_fit(&m, PKOS_TAG_TEXT, s), 1);
+    /* 4084 room: "error: " is 7, then 1359 whole characters = 4077 -> 4084. */
+    CHECK_EQ(m.tlv[0].len, 7 + 3 * ((PKOS_MSG_BODY_MAX - 4 - 7) / 3));
+    CHECK(pkos_msg_encode(&m, out, sizeof out) > 0);
+    CHECK_EQ(pkos_msg_get_text(&m, PKOS_TAG_TEXT, got, sizeof got), 0);
+    CHECK(strncmp(got, s, strlen(got)) == 0);
+
+    /* One byte short of the room: the last character is dropped whole. */
+    pkos_msg_init(&m, PKOS_MSG_RESULT);
+    memset(s, 'a', PKOS_MSG_BODY_MAX - 4 - 2);
+    strcpy(s + PKOS_MSG_BODY_MAX - 4 - 2, "\xea\xb0\x80");          /* 4085 bytes */
+    CHECK_EQ(pkos_msg_put_text_fit(&m, PKOS_TAG_TEXT, s), 1);
+    CHECK_EQ(m.tlv[0].len, PKOS_MSG_BODY_MAX - 4 - 2);
+
+    /* Exactly the room: kept whole. */
+    pkos_msg_init(&m, PKOS_MSG_RESULT);
+    memset(s, 'b', PKOS_MSG_BODY_MAX - 4);
+    s[PKOS_MSG_BODY_MAX - 4] = '\0';
+    CHECK_EQ(pkos_msg_put_text_fit(&m, PKOS_TAG_TEXT, s), 0);
+    CHECK_EQ(m.tlv[0].len, PKOS_MSG_BODY_MAX - 4);
+
+    /* Fits in the space left after other TLVs. */
+    pkos_msg_init(&m, 200);
+    CHECK_EQ(pkos_msg_put_str(&m, 6, "xyz"), 0);
+    CHECK_EQ(pkos_msg_put_text_fit(&m, 5, s), 1);
+    CHECK_EQ(m.body_len, PKOS_MSG_BODY_MAX);
+
+    /* Room for less than one character: an empty value, still truncated. */
+    pkos_msg_init(&m, 200);
+    memset(s, 'd', PKOS_MSG_BODY_MAX - 4 - 4 - 2);
+    s[PKOS_MSG_BODY_MAX - 4 - 4 - 2] = '\0';
+    CHECK_EQ(pkos_msg_put_str(&m, 6, s), 0);                        /* 2 bytes of room left */
+    CHECK_EQ(pkos_msg_put_text_fit(&m, 5, "\xea\xb0\x80"), 1);
+    CHECK_EQ(m.tlv[1].len, 0);
+    CHECK(pkos_msg_encode(&m, out, sizeof out) > 0);
+
+    /* Refusals leave the message unchanged. */
+    pkos_msg_init(&m, PKOS_MSG_RESULT);
+    before = m;
+    CHECK_EQ(pkos_msg_put_text_fit(&m, PKOS_TAG_TEXT, "a\x1b[2J"), -1);
+    CHECK_EQ(pkos_msg_put_text_fit(&m, PKOS_TAG_TEXT, "\xc3"), -1);
+    CHECK_EQ(pkos_msg_put_text_fit(&m, 0, "ok"), -1);
+    CHECK(memcmp(&m, &before, sizeof m) == 0);
+    CHECK_EQ(pkos_msg_put_text_fit(&m, PKOS_TAG_TEXT, "ok\n"), 0);
+    before = m;
+    CHECK_EQ(pkos_msg_put_text_fit(&m, PKOS_TAG_TEXT, "again"), -1);   /* duplicate */
+    CHECK(memcmp(&m, &before, sizeof m) == 0);
+    pkos_msg_init(&m, 200);
+    memset(s, 'c', PKOS_MSG_BODY_MAX - 4 - 1);
+    s[PKOS_MSG_BODY_MAX - 4 - 1] = '\0';
+    CHECK_EQ(pkos_msg_put_str(&m, 6, s), 0);                        /* 1 byte left */
+    before = m;
+    CHECK_EQ(pkos_msg_put_text_fit(&m, 5, "x"), -1);                /* no room for a TLV header */
+    CHECK(memcmp(&m, &before, sizeof m) == 0);
 }
 
 /* ---- send / recv ---------------------------------------------------------- */
@@ -571,6 +715,44 @@ static void test_send_to_closed_peer_is_epipe(void)
     close(sp[0]);
 }
 
+/* A full STATUS response for a 64-component catalog (longest names) goes
+ * through a fresh non-blocking socket without EAGAIN and arrives in order. */
+static void test_status_stream_64(void)
+{
+    char name[64];
+    pair();
+    fcntl(sp[0], F_SETFL, O_NONBLOCK);
+    fcntl(sp[1], F_SETFL, O_NONBLOCK);   /* a regression fails instead of hanging */
+    for (int i = 0; i < 64; i++) {
+        snprintf(name, sizeof name, "c%02d%s", i, NAME63 + 3);
+        pkos_msg_init(&m, PKOS_MSG_STATUS_ITEM);
+        CHECK_EQ(pkos_msg_put_str(&m, PKOS_TAG_NAME, name), 0);
+        CHECK_EQ(pkos_msg_put_u32(&m, PKOS_TAG_STATE, (uint32_t)(i % 3 + 1)), 0);
+        CHECK_EQ(pkos_msg_send(sp[0], &m, -1), 0);
+    }
+    pkos_msg_init(&m, PKOS_MSG_STATUS_END);
+    CHECK_EQ(pkos_msg_put_u32(&m, PKOS_TAG_COUNT, 64), 0);
+    CHECK_EQ(pkos_msg_send(sp[0], &m, -1), 0);
+
+    int fd = 0;
+    char got[64];
+    uint32_t v = 0;
+    for (int i = 0; i < 64; i++) {
+        CHECK_EQ(pkos_msg_recv(sp[1], &m2, &fd), 0);
+        CHECK_EQ(m2.type, PKOS_MSG_STATUS_ITEM);
+        snprintf(name, sizeof name, "c%02d%s", i, NAME63 + 3);
+        CHECK_EQ(pkos_msg_get_str(&m2, PKOS_TAG_NAME, got, sizeof got), 0);
+        CHECK_STREQ(got, name);
+        CHECK_EQ(pkos_msg_get_u32(&m2, PKOS_TAG_STATE, &v), 0);
+        CHECK_EQ(v, (uint32_t)(i % 3 + 1));
+    }
+    CHECK_EQ(pkos_msg_recv(sp[1], &m2, &fd), 0);
+    CHECK_EQ(m2.type, PKOS_MSG_STATUS_END);
+    CHECK_EQ(pkos_msg_get_u32(&m2, PKOS_TAG_COUNT, &v), 0);
+    CHECK_EQ(v, 64);
+    unpair();
+}
+
 static void test_recv_rejects_non_rights_control(void)
 {
     int fd = 99, on = 1;
@@ -588,6 +770,7 @@ int main(void)
     signal(SIGPIPE, SIG_IGN);   /* the fd-closure checks rely on EPIPE */
     RUN(test_golden_connect);
     RUN(test_golden_denied_u32);
+    RUN(test_golden_status_item);
     RUN(test_system_schemas_accepted);
     RUN(test_decode_rejects_framing);
     RUN(test_decode_size_boundary);
@@ -598,6 +781,8 @@ int main(void)
     RUN(test_get_text_rules);
     RUN(test_get_u32_contract);
     RUN(test_encode_refuses_invalid);
+    RUN(test_system_messages_bounded);
+    RUN(test_put_text_fit);
     RUN(test_fd_passing);
     RUN(test_recv_closes_extra_fds);
     RUN(test_recv_fd_schema);
@@ -610,5 +795,6 @@ int main(void)
     RUN(test_recv_eof_and_error);
     RUN(test_send_to_closed_peer_is_epipe);
     RUN(test_recv_rejects_non_rights_control);
+    RUN(test_status_stream_64);
     return CHECK_DONE();
 }

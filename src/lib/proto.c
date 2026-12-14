@@ -11,7 +11,7 @@
 
 /* Schema of the system messages (docs/protocol.md §4). Bit t = tag t. */
 #define T(tag) (1u << (tag))
-static const struct { unsigned required, allowed; int fd; } schema[10] = {
+static const struct { unsigned required, allowed; int fd; } schema[12] = {
     [PKOS_MSG_REGISTER]   = { T(PKOS_TAG_NAME),                    T(PKOS_TAG_NAME),                    1 },
     [PKOS_MSG_UNREGISTER] = { T(PKOS_TAG_NAME),                    T(PKOS_TAG_NAME),                    0 },
     [PKOS_MSG_CONNECT]    = { T(PKOS_TAG_IFACE),                   T(PKOS_TAG_IFACE),                   0 },
@@ -21,9 +21,11 @@ static const struct { unsigned required, allowed; int fd; } schema[10] = {
     [PKOS_MSG_RECONCILE]  = { 0,                                   0,                                   0 },
     [PKOS_MSG_RESULT]     = { T(PKOS_TAG_TEXT),                    T(PKOS_TAG_TEXT),                    0 },
     [PKOS_MSG_STATUS]     = { 0,                                   0,                                   0 },
+    [PKOS_MSG_STATUS_ITEM] = { T(PKOS_TAG_NAME) | T(PKOS_TAG_STATE), T(PKOS_TAG_NAME) | T(PKOS_TAG_STATE), 0 },
+    [PKOS_MSG_STATUS_END] = { T(PKOS_TAG_COUNT),                   T(PKOS_TAG_COUNT),                   0 },
 };
 
-static int is_system(unsigned type) { return type >= 1 && type <= 9; }
+static int is_system(unsigned type) { return type >= 1 && type <= PKOS_MSG_STATUS_END; }
 static int type_allowed(unsigned type) { return is_system(type) || type >= PKOS_MSG_APP_BASE; }
 static int fd_rule(unsigned type) { return is_system(type) ? schema[type].fd : FD_ANY; }
 
@@ -55,6 +57,13 @@ static int value_valid(uint16_t tag, const uint8_t *v, size_t n)
         return r >= PKOS_DENY_NOT_DECLARED && r <= PKOS_DENY_MALFORMED;
     case PKOS_TAG_TEXT:
         return pkos_text_check((const char *)v, n, 1) == NULL;   /* also rejects NUL */
+    case PKOS_TAG_STATE:
+        if (n != 4)
+            return 0;
+        unsigned long st = rd32(v);
+        return st >= PKOS_STATE_RUNNING && st <= PKOS_STATE_FAILED;
+    case PKOS_TAG_COUNT:
+        return n == 4;
     }
     return 0;
 }
@@ -127,6 +136,22 @@ int pkos_msg_put_u32(struct pkos_msg *m, uint16_t tag, uint32_t v)
     uint8_t b[4];
     wr32(b, v);
     return put(m, tag, b, 4);
+}
+
+int pkos_msg_put_text_fit(struct pkos_msg *m, uint16_t tag, const char *s)
+{
+    size_t n = strlen(s);
+    if (pkos_text_check(s, n, 1) != NULL || m->body_len > PKOS_MSG_BODY_MAX - 4)
+        return -1;
+    size_t room = PKOS_MSG_BODY_MAX - 4 - m->body_len;
+    if (n <= room)
+        return put(m, tag, s, n);
+    /* s is valid UTF-8, so a byte that is not a continuation byte (10xxxxxx)
+     * starts a character: cutting just before it keeps every character whole. */
+    size_t cut = room;
+    while (cut > 0 && ((unsigned char)s[cut] & 0xc0) == 0x80)
+        cut--;
+    return put(m, tag, s, cut) == 0 ? 1 : -1;
 }
 
 int pkos_msg_get_str(const struct pkos_msg *m, uint16_t tag, char *dst, size_t dstlen)

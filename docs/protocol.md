@@ -31,7 +31,7 @@
 | TLV 사이 여백, 본문 뒤 남는 바이트 | 없음(본문은 TLV로 정확히 채워진다) |
 
 - `version`이 1이 아니면 잘못된 메시지다.
-- `type` 0과 10~99는 예약되어 있어 잘못된 메시지다. 1~9는 시스템 메시지(§4), 100~65535는 응용 메시지(§6)다.
+- `type` 0과 12~99는 예약되어 있어 잘못된 메시지다. 1~11은 시스템 메시지(§4), 100~65535는 응용 메시지(§7)다.
 - TLV 순서는 자유다. 송신자는 넣은 순서대로 보내고, 수신자는 순서에 의존하지 않는다.
 - 같은 메시지 내용은 같은 바이트열로 인코딩된다(여백·패딩 없음). 구현은 디코딩한 메시지를 다시 인코딩하면 원래 바이트열이 나와야 한다.
 
@@ -44,6 +44,8 @@
 | 3 | `REASON` | u32(정확히 4바이트). 1 = `NOT_DECLARED`, 2 = `NO_PROVIDER`, 3 = `MALFORMED` |
 | 4 | `PEER` | 상대 부품 이름. `NAME`과 같은 형식 |
 | 5 | `TEXT` | 텍스트. 엄격한 UTF-8(과잉 인코딩, 서로게이트, U+10FFFF 초과 금지), 제어 문자 금지(C0, DEL, C1). 단 LF와 TAB은 허용. CR 금지. 빈 문자열 허용 |
+| 6 | `STATE` | u32(정확히 4바이트). 1 = `running`, 2 = `stopped`, 3 = `failed` |
+| 7 | `COUNT` | u32(정확히 4바이트). 값의 범위는 제한하지 않는다 |
 
 - 문자열 값에는 NUL이 없고, 끝에 NUL을 붙이지 않는다.
 - 시스템 메시지에서는 위 형식이 **수신 시 검사된다**. 응용 메시지에서는 tag 번호와 값의 뜻을 응용이 정하며, 수신자가 값을 직접 검사해야 한다(텍스트라면 TEXT 규칙으로 검사한다. `pkos_msg_get_text`).
@@ -61,8 +63,26 @@
 | 7 | `RECONCILE` | CLI → init | | | 없음 |
 | 8 | `RESULT` | init → CLI | `TEXT` | | 없음 |
 | 9 | `STATUS` | CLI → init | | | 없음 |
+| 10 | `STATUS_ITEM` | init → CLI | `NAME`, `STATE` | | 없음 |
+| 11 | `STATUS_END` | init → CLI | `COUNT` | | 없음 |
 
 표에 없는 tag가 있거나, 필수 tag가 없거나, fd 개수가 표와 다르면 잘못된 메시지다.
+
+### 4.1 크기 상한 (불변식)
+
+**시스템 메시지는 모두 크기 상한이 계산되어야 하고, 그 상한은 4096바이트보다 충분히 작아야 한다.** 개수가 정해지지 않은 목록을 메시지 하나에 담지 않는다. 목록은 항목마다 메시지 하나로 보내고 끝 메시지로 마무리한다(§6.2의 `STATUS`).
+
+| type | 최대 크기(바이트) | 계산 |
+|---|---|---|
+| `REGISTER`, `UNREGISTER`, `CONNECT`, `CONNECT_OK` | 75 | 8 + (4 + 63) |
+| `DENIED` | 83 | 8 + (4 + 63) + (4 + 4) |
+| `INCOMING` | 142 | 8 + (4 + 63) × 2 |
+| `RECONCILE`, `STATUS` | 8 | 헤더뿐 |
+| `STATUS_ITEM` | 83 | 8 + (4 + 63) + (4 + 4) |
+| `STATUS_END` | 16 | 8 + (4 + 4) |
+| `RESULT` | 4096 | `TEXT`는 자유 텍스트다. 송신자는 넣을 수 있는 만큼만 넣고, **UTF-8 문자 경계에서 자른다**(`pkos_msg_put_text_fit`). 잘린 응답도 정상 메시지다 |
+
+새 시스템 메시지를 추가할 때는 이 표에 상한을 적고, 단위 테스트(`test_system_messages_bounded`)에 최장 값으로 인코딩하는 경우를 넣는다.
 
 ## 5. 수신 규칙
 
@@ -92,8 +112,11 @@
 ### 6.2 init 제어 소켓 (Task 7)
 
 - CLI는 `ROOT/run/pkos/init.sock`(`SOCK_SEQPACKET`)에 연결한다.
-- `RECONCILE` → init이 현재 세대를 다시 읽고 재조정한 뒤 `RESULT{TEXT="ok generation <n>"}`, 실패하면 `RESULT{TEXT="error: <이유>"}`.
-- `STATUS` → `RESULT{TEXT=<부품마다 "<name> running|stopped|failed" 한 줄>}`.
+- `RECONCILE` → init이 현재 세대를 다시 읽고 재조정한 뒤 `RESULT{TEXT="ok generation <n>"}`, 실패하면 `RESULT{TEXT="error: <이유>"}`. 이유가 길면 §4.1에 따라 문자 경계에서 잘린다.
+- `STATUS` → 카탈로그의 부품마다 카탈로그 순서(이름의 바이트 오름차순)로 `STATUS_ITEM{NAME, STATE}`를 하나씩 보내고, 마지막에 `STATUS_END{COUNT=보낸 STATUS_ITEM 수}`를 보낸다. 부품이 없으면 `STATUS_END{COUNT=0}`만 보낸다.
+  - CLI는 `STATUS_END`를 받을 때까지 읽는다. 다음 경우는 응답 전체를 오류로 처리하고 아무것도 출력하지 않는다: `STATUS_ITEM` 수와 `COUNT`가 다름, 이름이 오름차순이 아니거나 중복, `STATUS_END` 전에 연결 종료, 그 밖의 type 수신.
+  - init은 제어 클라이언트 소켓을 non-blocking으로 다룬다. 응답 도중 송신이 `EAGAIN`이나 다른 오류로 실패하면 그 클라이언트 연결을 닫고 다음 일을 계속한다(응답을 읽지 않는 CLI 때문에 init이 멈추지 않게 한다). 부품 64개의 최장 응답(65개 메시지, 각 83바이트 이하)은 새 소켓의 기본 송신 버퍼에 들어간다(`test_status_stream_64`).
+  - 요청 하나에 대한 응답이 끝나기 전에는 같은 연결의 다음 요청을 읽지 않는다.
 
 ## 7. 응용 메시지 (Task 6)
 
@@ -121,7 +144,16 @@
 03 00  04 00  02 00 00 00
 ```
 
+`STATUS_ITEM{NAME="logd", STATE=running}` (24바이트):
+
+```
+01 00  0a 00  10 00 00 00
+01 00  04 00  6c 6f 67 64          NAME, len 4, "logd"
+06 00  04 00  01 00 00 00          STATE, len 4, 1 = running
+```
+
 ## 9. 버전 규칙
 
 - 이 문서의 어떤 규칙이라도 수신 판정을 바꾸는 변경(새 시스템 type, 새 tag, 제한 변경)은 `version`을 올린다.
 - 버전 1 수신자는 버전 1이 아닌 메시지를 잘못된 메시지로 처리한다. 버전 협상은 1단계 범위가 아니다.
+- 예외: 첫 배포 전에는 버전 1의 내용을 고칠 수 있다. `STATUS_ITEM`, `STATUS_END`, `STATE`, `COUNT`는 배포 전에 버전 1에 추가되었다.

@@ -5,7 +5,9 @@
  *    RFC 3629 §4) must agree with pkos_msg_decode on accept/reject.
  * 2. Accepted input is canonical: encoding the decoded message, and rebuilding
  *    it TLV by TLV with the put functions, both give back the exact bytes.
- * 3. Accessors agree with the raw TLV bytes for every tag. */
+ * 3. Accessors agree with the raw TLV bytes for every tag.
+ * 4. pkos_msg_put_text_fit stores the longest whole-character prefix of every
+ *    valid text value that fits after a filler TLV whose size the input picks. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,15 +81,15 @@ static int spec_text(const uint8_t *s, size_t n)
 
 /* Allowed tags per system type (index = type), required tags, as written in
  * docs/protocol.md §4. */
-static const char *const allowed[10] = { 0, "1", "1", "2", "2", "23", "24", "", "5", "" };
-static const char *const required[10] = { 0, "1", "1", "2", "2", "3", "24", "", "5", "" };
+static const char *const allowed[12] = { 0, "1", "1", "2", "2", "23", "24", "", "5", "", "16", "7" };
+static const char *const required[12] = { 0, "1", "1", "2", "2", "3", "24", "", "5", "", "16", "7" };
 
 static int spec_ok(const uint8_t *d, size_t n)
 {
     if (n < 8 || n > 4096 || u16(d) != 1)
         return 0;
     unsigned type = u16(d + 2);
-    if (type == 0 || (type >= 10 && type <= 99))
+    if (type == 0 || (type >= 12 && type <= 99))
         return 0;
     if ((d[4] | d[5] << 8 | (unsigned long)d[6] << 16 | (unsigned long)d[7] << 24) != n - 8)
         return 0;
@@ -104,13 +106,14 @@ static int spec_ok(const uint8_t *d, size_t n)
             return 0;
         seen[tag / 32] |= 1u << (tag % 32);
         const uint8_t *v = d + p + 4;
-        if (type < 10) {
+        if (type < 12) {
             char t = (char)('0' + tag);
             if (tag > 9 || !strchr(allowed[type], t))
                 return 0;
             int ok = tag == 1 || tag == 4 ? spec_name(v, len)
                    : tag == 2 ? spec_iface(v, len)
-                   : tag == 3 ? len == 4 && v[1] == 0 && v[2] == 0 && v[3] == 0 && v[0] >= 1 && v[0] <= 3
+                   : tag == 3 || tag == 6 ? len == 4 && v[1] == 0 && v[2] == 0 && v[3] == 0 && v[0] >= 1 && v[0] <= 3
+                   : tag == 7 ? len == 4
                    : spec_text(v, len);
             if (!ok)
                 return 0;
@@ -118,11 +121,45 @@ static int spec_ok(const uint8_t *d, size_t n)
         }
         p += 4 + len;
     }
-    if (type < 10)
+    if (type < 12)
         for (const char *r = required[type]; *r; r++)
             if (!strchr(present, *r))
                 return 0;
     return 1;
+}
+
+/* Length of the UTF-8 character whose lead byte is b (s is valid text). */
+static size_t char_len(uint8_t b) { return b < 0x80 ? 1 : b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4; }
+
+static void check_fit(const char *s, size_t n, unsigned seed)
+{
+    static struct pkos_msg f;
+    static char filler[PKOS_MSG_BODY_MAX];
+    size_t flen = seed % (PKOS_MSG_BODY_MAX - 4);
+    memset(filler, 'f', flen);
+    filler[flen] = '\0';
+    pkos_msg_init(&f, 200);
+    if (pkos_msg_put_str(&f, 9, filler) != 0)
+        abort();
+    size_t room = PKOS_MSG_BODY_MAX - (4 + flen) - 4;   /* fits: flen <= 4083 - 4 */
+    int r = pkos_msg_put_text_fit(&f, 5, s);
+    if (room > PKOS_MSG_BODY_MAX) {                      /* no room for a TLV header */
+        if (r != -1 || f.n_tlv != 1)
+            abort();
+        return;
+    }
+    if (r != (n <= room ? 0 : 1) || f.n_tlv != 2)
+        abort();
+    size_t got = f.tlv[1].len;
+    if (got > room || memcmp(f.body + f.tlv[1].off, s, got) != 0)
+        abort();
+    if (r == 0 ? got != n : got + char_len((uint8_t)s[got]) <= room)
+        abort();                                         /* not the longest prefix */
+    if (!spec_text(f.body + f.tlv[1].off, got))
+        abort();
+    uint8_t out[PKOS_MSG_MAX];
+    if (pkos_msg_encode(&f, out, sizeof out) < 0)
+        abort();
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
@@ -157,6 +194,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             abort();
         if (has_nul)
             return 0;   /* the string builder cannot express embedded NUL */
+        if (text_ok)
+            /* The filler size comes from the last two bytes: the header is
+             * nearly constant, the tail varies with the values. */
+            check_fit(s, m.tlv[i].len, u16(data + size - 2));
         if (pkos_msg_put_str(&rebuilt, m.tlv[i].tag, s) != 0)
             abort();
     }
