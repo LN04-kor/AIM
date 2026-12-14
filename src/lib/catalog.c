@@ -1,0 +1,173 @@
+/* SPDX-License-Identifier: MIT */
+#include "catalog.h"
+#include "graph.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fail(char *err, size_t errlen, const char *fmt, ...)
+{
+    if (err && errlen) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(err, errlen, fmt, ap);
+        va_end(ap);
+    }
+    return -1;
+}
+
+static int cmp_names(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Reads every "<stem><ext>" file in dir/sub, sorted by name. */
+static int load_kind(const char *dir, const char *sub, const char *ext, enum pkos_kind kind,
+                     struct pkos_manifest *arr, int *count, char *err, size_t errlen)
+{
+    char path[PKOS_PATH_MAX * 2];
+    char *names[PKOS_CATALOG_MAX + 1];
+    int n = 0, rc = -1;
+    size_t extlen = strlen(ext);
+    struct dirent *de;
+
+    snprintf(path, sizeof path, "%s/%s", dir, sub);
+    DIR *d = opendir(path);
+    if (!d)
+        return fail(err, errlen, "%s: %s", path, strerror(errno));
+
+    while ((de = readdir(d)) != NULL) {
+        size_t len = strlen(de->d_name);
+        if (de->d_name[0] == '.' || len <= extlen || strcmp(de->d_name + len - extlen, ext) != 0)
+            continue;
+        if (n == PKOS_CATALOG_MAX) {
+            fail(err, errlen, "%s: more than %d manifests", path, PKOS_CATALOG_MAX);
+            goto out;
+        }
+        if (!(names[n] = strdup(de->d_name))) {
+            fail(err, errlen, "%s: out of memory", path);
+            goto out;
+        }
+        n++;
+    }
+    qsort(names, (size_t)n, sizeof names[0], cmp_names);
+
+    for (int i = 0; i < n; i++) {
+        char merr[256];
+        size_t stem = strlen(names[i]) - extlen;
+        snprintf(path, sizeof path, "%s/%s/%s", dir, sub, names[i]);
+        if (pkos_manifest_load(path, &arr[i], merr, sizeof merr) != 0) {
+            fail(err, errlen, "%s: %s", path, merr);
+            goto out;
+        }
+        if (arr[i].kind != kind) {
+            fail(err, errlen, "%s: kind must be '%s'", path,
+                 kind == PKOS_KIND_COMPONENT ? "component" : "feature");
+            goto out;
+        }
+        if (strlen(arr[i].name) != stem || strncmp(arr[i].name, names[i], stem) != 0) {
+            fail(err, errlen, "%s: name '%s' does not match file name", path, arr[i].name);
+            goto out;
+        }
+    }
+    *count = n;
+    rc = 0;
+out:
+    for (int i = 0; i < n; i++)
+        free(names[i]);
+    closedir(d);
+    return rc;
+}
+
+static int validate(const struct pkos_catalog *c, char *err, size_t errlen)
+{
+    int owners[PKOS_CATALOG_MAX] = { 0 };
+
+    for (int f = 0; f < c->n_feat; f++) {
+        for (int k = 0; k < c->feat[f].n_components; k++) {
+            int ci = pkos_catalog_comp_index(c, c->feat[f].components[k]);
+            if (ci < 0)
+                return fail(err, errlen, "feature '%s': unknown component '%s'",
+                            c->feat[f].name, c->feat[f].components[k]);
+            owners[ci]++;
+        }
+    }
+    for (int i = 0; i < c->n_comp; i++) {
+        if (owners[i] == 0)
+            return fail(err, errlen, "component '%s' belongs to no feature", c->comp[i].name);
+        if (owners[i] > 1)
+            return fail(err, errlen, "component '%s' belongs to more than one feature", c->comp[i].name);
+    }
+    for (int i = 0; i < c->n_comp; i++)
+        for (int p = 0; p < c->comp[i].n_provides; p++)
+            for (int j = i + 1; j < c->n_comp; j++)
+                for (int q = 0; q < c->comp[j].n_provides; q++)
+                    if (strcmp(c->comp[i].provides[p], c->comp[j].provides[q]) == 0)
+                        return fail(err, errlen, "interface '%s' provided by both '%s' and '%s'",
+                                    c->comp[i].provides[p], c->comp[i].name, c->comp[j].name);
+
+    int order[PKOS_CATALOG_MAX];
+    pkos_set all = c->n_comp == 64 ? ~0ULL : (1ULL << c->n_comp) - 1;
+    if (pkos_graph_start_order(c, all, order, PKOS_CATALOG_MAX) < 0)
+        return fail(err, errlen, "dependency cycle between components");
+    return 0;
+}
+
+int pkos_catalog_load(const char *system_dir, struct pkos_catalog *cat, char *err, size_t errlen)
+{
+    struct pkos_catalog *tmp = calloc(1, sizeof *tmp);
+    int rc = -1;
+
+    if (!tmp)
+        return fail(err, errlen, "out of memory");
+    if (load_kind(system_dir, "components", ".comp", PKOS_KIND_COMPONENT, tmp->comp, &tmp->n_comp,
+                  err, errlen) == 0 &&
+        load_kind(system_dir, "features", ".feat", PKOS_KIND_FEATURE, tmp->feat, &tmp->n_feat,
+                  err, errlen) == 0 &&
+        validate(tmp, err, errlen) == 0) {
+        memcpy(cat, tmp, sizeof *cat);
+        rc = 0;
+    }
+    free(tmp);
+    return rc;
+}
+
+int pkos_catalog_comp_index(const struct pkos_catalog *c, const char *name)
+{
+    for (int i = 0; i < c->n_comp; i++)
+        if (strcmp(c->comp[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+int pkos_catalog_feat_index(const struct pkos_catalog *c, const char *name)
+{
+    for (int i = 0; i < c->n_feat; i++)
+        if (strcmp(c->feat[i].name, name) == 0)
+            return i;
+    return -1;
+}
+
+int pkos_catalog_feature_of(const struct pkos_catalog *c, int comp_index)
+{
+    if (comp_index < 0 || comp_index >= c->n_comp)
+        return -1;
+    for (int f = 0; f < c->n_feat; f++)
+        for (int k = 0; k < c->feat[f].n_components; k++)
+            if (strcmp(c->feat[f].components[k], c->comp[comp_index].name) == 0)
+                return f;
+    return -1;
+}
+
+int pkos_catalog_provider(const struct pkos_catalog *c, const char *iface)
+{
+    for (int i = 0; i < c->n_comp; i++)
+        for (int p = 0; p < c->comp[i].n_provides; p++)
+            if (strcmp(c->comp[i].provides[p], iface) == 0)
+                return i;
+    return -1;
+}

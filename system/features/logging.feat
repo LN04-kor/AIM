@@ -1,0 +1,4 @@
+kind = feature
+name = logging
+title = 로그 수집
+components = logd

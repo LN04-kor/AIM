@@ -1,0 +1,7 @@
+kind = component
+name = logd
+version = 1
+exec = /pkos/bin/logd
+provides = log.write@1
+sandbox.ro_paths = /pkos/bin
+limits.memory = 16M

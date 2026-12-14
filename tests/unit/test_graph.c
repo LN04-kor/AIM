@@ -1,0 +1,567 @@
+/* SPDX-License-Identifier: MIT */
+#include <stdarg.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "check.h"
+#include "../../src/lib/catalog.h"
+#include "../../src/lib/graph.h"
+
+#define FIXTURE "tests/fixtures/catalog-basic"
+
+static struct pkos_catalog *cat;
+static char err[512];
+
+/* ---- helpers ------------------------------------------------------------ */
+
+static int fi(const char *name) { return pkos_catalog_feat_index(cat, name); }
+static int ci(const char *name) { return pkos_catalog_comp_index(cat, name); }
+
+/* Feature set from a NULL-terminated list of names. */
+static pkos_set fset(const char *first, ...)
+{
+    pkos_set s = 0;
+    va_list ap;
+    va_start(ap, first);
+    for (const char *n = first; n; n = va_arg(ap, const char *)) {
+        int i = fi(n);
+        if (i < 0) {
+            fprintf(stderr, "fset: unknown feature %s\n", n);
+            abort();
+        }
+        s |= 1ULL << i;
+    }
+    va_end(ap);
+    return s;
+}
+
+static pkos_set cset(const char *first, ...)
+{
+    pkos_set s = 0;
+    va_list ap;
+    va_start(ap, first);
+    for (const char *n = first; n; n = va_arg(ap, const char *)) {
+        int i = ci(n);
+        if (i < 0) {
+            fprintf(stderr, "cset: unknown component %s\n", n);
+            abort();
+        }
+        s |= 1ULL << i;
+    }
+    va_end(ap);
+    return s;
+}
+
+static void load_fixture(void)
+{
+    err[0] = '\0';
+    if (pkos_catalog_load(FIXTURE, cat, err, sizeof err) != 0) {
+        fprintf(stderr, "cannot load fixture: %s\n", err);
+        abort();
+    }
+}
+
+static char tmpdir[64];
+
+static void write_file(const char *rel, const char *text)
+{
+    char path[256];
+    snprintf(path, sizeof path, "%s/%s", tmpdir, rel);
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); abort(); }
+    fputs(text, f);
+    fclose(f);
+}
+
+static void new_tmp_catalog(void)
+{
+    char sub[128];
+    strcpy(tmpdir, "/tmp/pkos-cat-XXXXXX");
+    if (!mkdtemp(tmpdir)) { perror("mkdtemp"); abort(); }
+    snprintf(sub, sizeof sub, "%s/components", tmpdir);
+    mkdir(sub, 0755);
+    snprintf(sub, sizeof sub, "%s/features", tmpdir);
+    mkdir(sub, 0755);
+}
+
+static void comp(const char *name, const char *provides, const char *requires)
+{
+    char rel[128], text[512];
+    snprintf(rel, sizeof rel, "components/%s.comp", name);
+    snprintf(text, sizeof text,
+             "kind = component\nname = %s\nversion = 1\nexec = /pkos/bin/%s\nprovides = %s\nrequires = %s\n",
+             name, name, provides, requires);
+    write_file(rel, text);
+}
+
+static void feat(const char *name, const char *components, int locked)
+{
+    char rel[128], text[512];
+    snprintf(rel, sizeof rel, "features/%s.feat", name);
+    snprintf(text, sizeof text, "kind = feature\nname = %s\ntitle = %s\ncomponents = %s\nlocked = %s\n",
+             name, name, components, locked ? "yes" : "no");
+    write_file(rel, text);
+}
+
+static int load_tmp(void)
+{
+    char cmd[128];
+    err[0] = '\0';
+    int r = pkos_catalog_load(tmpdir, cat, err, sizeof err);
+    snprintf(cmd, sizeof cmd, "rm -rf %s", tmpdir);
+    if (system(cmd) != 0)
+        abort();
+    return r;
+}
+
+/* ---- catalog ------------------------------------------------------------ */
+
+static void test_load_sorted(void)
+{
+    load_fixture();
+    CHECK_EQ(cat->n_feat, 4);
+    CHECK_STREQ(cat->feat[0].name, "core");
+    CHECK_STREQ(cat->feat[1].name, "diagnostics");
+    CHECK_STREQ(cat->feat[2].name, "logging");
+    CHECK_STREQ(cat->feat[3].name, "time");
+    CHECK_EQ(cat->n_comp, 3);
+    CHECK_STREQ(cat->comp[0].name, "clockd");
+    CHECK_STREQ(cat->comp[1].name, "logd");
+    CHECK_STREQ(cat->comp[2].name, "probe");
+    CHECK_EQ(pkos_catalog_provider(cat, "time.now@1"), ci("clockd"));
+}
+
+static void test_lookups(void)
+{
+    load_fixture();
+    CHECK_EQ(ci("nope"), -1);
+    CHECK_EQ(fi("nope"), -1);
+    CHECK_EQ(pkos_catalog_feature_of(cat, ci("clockd")), fi("time"));
+    CHECK_EQ(pkos_catalog_feature_of(cat, ci("probe")), fi("diagnostics"));
+    CHECK_EQ(pkos_catalog_feature_of(cat, -1), -1);
+    CHECK_EQ(pkos_catalog_feature_of(cat, cat->n_comp), -1);
+    CHECK_EQ(pkos_catalog_provider(cat, "log.write@1"), ci("logd"));
+    CHECK_EQ(pkos_catalog_provider(cat, "log.write@2"), -1);
+}
+
+static void test_system_catalog_matches_fixture(void)
+{
+    struct pkos_catalog *sys = calloc(1, sizeof *sys);
+    load_fixture();
+    CHECK_EQ(pkos_catalog_load("system", sys, err, sizeof err), 0);
+    CHECK(memcmp(sys, cat, sizeof *sys) == 0);
+    free(sys);
+}
+
+static void test_catalog_missing_dir(void)
+{
+    CHECK_EQ(pkos_catalog_load("/nonexistent/pkos", cat, err, sizeof err), -1);
+    CHECK(strstr(err, "/nonexistent/pkos") != NULL);
+}
+
+static void test_catalog_rejects_duplicate_provider(void)
+{
+    new_tmp_catalog();
+    comp("a", "x@1", "");
+    comp("b", "x@1", "");
+    feat("f", "a b", 0);
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(strstr(err, "x@1") != NULL);
+}
+
+static void test_catalog_rejects_orphan_component(void)
+{
+    new_tmp_catalog();
+    comp("a", "", "");
+    comp("lonely", "", "");
+    feat("f", "a", 0);
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(strstr(err, "lonely") != NULL);
+}
+
+static void test_catalog_rejects_component_in_two_features(void)
+{
+    new_tmp_catalog();
+    comp("a", "", "");
+    feat("f", "a", 0);
+    feat("g", "a", 0);
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(strstr(err, "'a'") != NULL);
+}
+
+static void test_catalog_rejects_unknown_component_in_feature(void)
+{
+    new_tmp_catalog();
+    comp("a", "", "");
+    feat("f", "a ghost", 0);
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(strstr(err, "ghost") != NULL);
+}
+
+static void test_catalog_rejects_name_mismatch(void)
+{
+    new_tmp_catalog();
+    write_file("components/a.comp", "kind = component\nname = b\nversion = 1\nexec = /x\n");
+    feat("f", "b", 0);
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(strstr(err, "a.comp") != NULL);
+}
+
+static void test_catalog_rejects_wrong_kind_in_dir(void)
+{
+    new_tmp_catalog();
+    write_file("components/f.comp", "kind = feature\nname = f\ntitle = F\ncomponents =\n");
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(strstr(err, "f.comp") != NULL);
+}
+
+static void test_catalog_reports_manifest_error_with_path(void)
+{
+    new_tmp_catalog();
+    write_file("components/a.comp", "kind = component\nname = a\nbogus = 1\n");
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(strstr(err, "components/a.comp") != NULL);
+    CHECK(strstr(err, "line 3:") != NULL);
+}
+
+static void test_catalog_rejects_dependency_cycle(void)
+{
+    new_tmp_catalog();
+    comp("a", "x@1", "y@1");
+    comp("b", "y@1", "x@1");
+    feat("f", "a", 0);
+    feat("g", "b", 0);
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(strstr(err, "cycle") != NULL);
+}
+
+static void test_catalog_rejects_self_dependency(void)
+{
+    new_tmp_catalog();
+    comp("a", "x@1", "x@1");
+    feat("f", "a", 0);
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(strstr(err, "cycle") != NULL);
+}
+
+static void test_catalog_ignores_other_files(void)
+{
+    new_tmp_catalog();
+    comp("a", "", "");
+    feat("f", "a", 0);
+    write_file("components/README", "not a manifest");
+    write_file("components/a.comp~", "editor backup");
+    write_file("components/.hidden.comp", "garbage");
+    write_file("features/notes.txt", "garbage");
+    CHECK_EQ(load_tmp(), 0);
+    CHECK_EQ(cat->n_comp, 1);
+    CHECK_EQ(cat->n_feat, 1);
+}
+
+static void test_catalog_allows_unprovided_requires(void)
+{
+    /* A missing provider is not a catalog error: only enabling it fails. */
+    new_tmp_catalog();
+    comp("a", "", "missing@1");
+    feat("f", "a", 0);
+    CHECK_EQ(load_tmp(), 0);
+}
+
+static void make_many_features(int n)
+{
+    char name[16];
+    new_tmp_catalog();
+    for (int i = 0; i < n; i++) {
+        snprintf(name, sizeof name, "f%02d", i);
+        feat(name, "", 0);
+    }
+}
+
+static void test_catalog_64_features_ok_65_rejected(void)
+{
+    make_many_features(64);
+    CHECK_EQ(load_tmp(), 0);
+    CHECK_EQ(cat->n_feat, 64);
+    make_many_features(65);
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(strstr(err, "features: more than 64 manifests") != NULL);
+}
+
+static void make_many_components(int n)
+{
+    /* At most 16 components per feature (manifest list limit). */
+    char name[16], list[5][256] = { "", "", "", "", "" }, fname[16];
+    new_tmp_catalog();
+    for (int i = 0; i < n; i++) {
+        snprintf(name, sizeof name, "c%02d", i);
+        comp(name, "", "");
+        strcat(list[i / 16], name);
+        strcat(list[i / 16], " ");
+    }
+    for (int k = 0; k <= (n - 1) / 16; k++) {
+        snprintf(fname, sizeof fname, "g%d", k);
+        feat(fname, list[k], 0);
+    }
+}
+
+static void test_catalog_64_components_ok_65_rejected(void)
+{
+    make_many_components(64);
+    CHECK_EQ(load_tmp(), 0);
+    CHECK_EQ(cat->n_comp, 64);
+    make_many_components(65);
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(strstr(err, "components: more than 64 manifests") != NULL);
+}
+
+static void test_catalog_error_leaves_output_untouched(void)
+{
+    struct pkos_catalog *before = malloc(sizeof *before);
+    load_fixture();
+    memcpy(before, cat, sizeof *cat);
+    new_tmp_catalog();
+    comp("a", "", "");          /* orphan: load fails after reading files */
+    CHECK_EQ(load_tmp(), -1);
+    CHECK(memcmp(before, cat, sizeof *cat) == 0);
+    free(before);
+}
+
+/* ---- graph: remove ------------------------------------------------------ */
+
+static pkos_set all_features(void) { return fset("core", "logging", "time", "diagnostics", NULL); }
+
+static void test_remove_transitive(void)
+{
+    pkos_set nw = 0, imp = 0;
+    load_fixture();
+    CHECK_EQ(pkos_graph_remove(cat, all_features(), "logging", &nw, &imp, err, sizeof err), 0);
+    CHECK_EQ(imp, fset("time", "diagnostics", NULL));
+    CHECK_EQ(nw, fset("core", NULL));
+}
+
+static void test_remove_leaf(void)
+{
+    pkos_set nw = 0, imp = 1;
+    load_fixture();
+    CHECK_EQ(pkos_graph_remove(cat, all_features(), "diagnostics", &nw, &imp, err, sizeof err), 0);
+    CHECK_EQ(imp, 0);
+    CHECK_EQ(nw, fset("core", "logging", "time", NULL));
+}
+
+static void test_remove_middle(void)
+{
+    pkos_set nw = 0, imp = 0;
+    load_fixture();
+    CHECK_EQ(pkos_graph_remove(cat, all_features(), "time", &nw, &imp, err, sizeof err), 0);
+    CHECK_EQ(imp, fset("diagnostics", NULL));
+    CHECK_EQ(nw, fset("core", "logging", NULL));
+}
+
+static void test_remove_locked(void)
+{
+    pkos_set nw = 0, imp = 0;
+    load_fixture();
+    CHECK_EQ(pkos_graph_remove(cat, all_features(), "core", &nw, &imp, err, sizeof err), -1);
+    CHECK_STREQ(err, "'core' 기능은 잠겨 있어 제거할 수 없습니다");
+}
+
+static void test_remove_blocked_by_locked_dependent(void)
+{
+    pkos_set nw = 0, imp = 0;
+    new_tmp_catalog();
+    comp("store", "store.put@1", "");
+    comp("shell", "", "store.put@1");
+    feat("storage", "store", 0);
+    feat("base", "shell", 1);
+    CHECK_EQ(load_tmp(), 0);
+    CHECK_EQ(pkos_graph_remove(cat, fset("storage", "base", NULL), "storage", &nw, &imp, err, sizeof err), -1);
+    CHECK_STREQ(err, "잠긴 기능 'base'이(가) 이 기능에 의존합니다");
+}
+
+static void test_remove_unknown_and_inactive(void)
+{
+    pkos_set nw = 0, imp = 0;
+    load_fixture();
+    CHECK_EQ(pkos_graph_remove(cat, all_features(), "ghost", &nw, &imp, err, sizeof err), -1);
+    CHECK_STREQ(err, "알 수 없는 기능: ghost");
+    CHECK_EQ(pkos_graph_remove(cat, fset("core", NULL), "logging", &nw, &imp, err, sizeof err), -1);
+    CHECK_STREQ(err, "활성화되지 않은 기능입니다: logging");
+}
+
+static void test_remove_ignores_preexisting_breakage(void)
+{
+    /* time is already broken (logging missing); removing diagnostics must not blame it. */
+    pkos_set nw = 0, imp = 1;
+    load_fixture();
+    CHECK_EQ(pkos_graph_remove(cat, fset("core", "time", "diagnostics", NULL), "diagnostics",
+                               &nw, &imp, err, sizeof err), 0);
+    CHECK_EQ(imp, 0);
+    CHECK_EQ(nw, fset("core", "time", NULL));
+}
+
+static void test_remove_error_leaves_outputs_untouched(void)
+{
+    pkos_set nw = 0x1234, imp = 0x5678;
+    load_fixture();
+    CHECK_EQ(pkos_graph_remove(cat, all_features(), "core", &nw, &imp, err, sizeof err), -1);
+    CHECK_EQ(nw, 0x1234);
+    CHECK_EQ(imp, 0x5678);
+}
+
+/* ---- graph: add --------------------------------------------------------- */
+
+static void test_add_closure(void)
+{
+    pkos_set nw = 0, added = 0;
+    load_fixture();
+    CHECK_EQ(pkos_graph_add(cat, fset("core", NULL), "diagnostics", &nw, &added, err, sizeof err), 0);
+    CHECK_EQ(added, fset("logging", "time", NULL));
+    CHECK_EQ(nw, all_features());
+}
+
+static void test_add_without_extra(void)
+{
+    pkos_set nw = 0, added = 1;
+    load_fixture();
+    CHECK_EQ(pkos_graph_add(cat, fset("core", "logging", NULL), "time", &nw, &added, err, sizeof err), 0);
+    CHECK_EQ(added, 0);
+    CHECK_EQ(nw, fset("core", "logging", "time", NULL));
+}
+
+static void test_add_unknown_and_active(void)
+{
+    pkos_set nw = 0, added = 0;
+    load_fixture();
+    CHECK_EQ(pkos_graph_add(cat, fset("core", NULL), "ghost", &nw, &added, err, sizeof err), -1);
+    CHECK_STREQ(err, "알 수 없는 기능: ghost");
+    CHECK_EQ(pkos_graph_add(cat, all_features(), "time", &nw, &added, err, sizeof err), -1);
+    CHECK_STREQ(err, "이미 활성화된 기능입니다: time");
+}
+
+static void test_add_missing_provider(void)
+{
+    pkos_set nw = 0x11, added = 0x22;
+    new_tmp_catalog();
+    comp("a", "", "missing@1");
+    feat("f", "a", 0);
+    CHECK_EQ(load_tmp(), 0);
+    CHECK_EQ(pkos_graph_add(cat, 0, "f", &nw, &added, err, sizeof err), -1);
+    CHECK_STREQ(err, "'a' 부품이 필요로 하는 'missing@1'을(를) 제공하는 부품이 없습니다");
+    CHECK_EQ(nw, 0x11);
+    CHECK_EQ(added, 0x22);
+}
+
+/* ---- graph: check, components, order ------------------------------------ */
+
+static void test_check(void)
+{
+    load_fixture();
+    CHECK_EQ(pkos_graph_check(cat, all_features(), err, sizeof err), 0);
+    CHECK_EQ(pkos_graph_check(cat, 0, err, sizeof err), 0);
+    CHECK_EQ(pkos_graph_check(cat, fset("core", "logging", NULL), err, sizeof err), 0);
+    CHECK_EQ(pkos_graph_check(cat, fset("core", "time", NULL), err, sizeof err), -1);
+    CHECK_STREQ(err, "'clockd' 부품이 필요로 하는 'log.write@1'을(를) 제공하는 기능이 활성화되어 있지 않습니다");
+}
+
+static void test_rejects_bits_outside_catalog(void)
+{
+    pkos_set nw, other, bogus = all_features() | (1ULL << 40);
+    load_fixture();
+    CHECK_EQ(pkos_graph_check(cat, bogus, err, sizeof err), -1);
+    CHECK_EQ(pkos_graph_add(cat, fset("core", NULL) | (1ULL << 63), "time", &nw, &other, err, sizeof err), -1);
+    CHECK_EQ(pkos_graph_remove(cat, bogus, "time", &nw, &other, err, sizeof err), -1);
+}
+
+static void test_components(void)
+{
+    load_fixture();
+    CHECK_EQ(pkos_graph_components(cat, fset("time", "diagnostics", NULL)), cset("clockd", "probe", NULL));
+    CHECK_EQ(pkos_graph_components(cat, fset("core", NULL)), 0);
+    CHECK_EQ(pkos_graph_components(cat, 0), 0);
+}
+
+static void test_start_order(void)
+{
+    int order[8];
+    load_fixture();
+    CHECK_EQ(pkos_graph_start_order(cat, cset("clockd", "logd", "probe", NULL), order, 8), 3);
+    CHECK_EQ(order[0], ci("logd"));
+    CHECK_EQ(order[1], ci("clockd"));
+    CHECK_EQ(order[2], ci("probe"));
+}
+
+static void test_start_order_subset(void)
+{
+    int order[8];
+    load_fixture();
+    CHECK_EQ(pkos_graph_start_order(cat, cset("probe", "clockd", NULL), order, 8), 2);
+    CHECK_EQ(order[0], ci("clockd"));
+    CHECK_EQ(order[1], ci("probe"));
+}
+
+static void test_start_order_ties_by_name(void)
+{
+    /* Ready set is drained in name order: m and z are ready first, a waits for z. */
+    int order[8];
+    new_tmp_catalog();
+    comp("z", "p@1", "");
+    comp("a", "", "p@1");
+    comp("m", "", "");
+    feat("f", "a m z", 0);
+    CHECK_EQ(load_tmp(), 0);
+    CHECK_EQ(pkos_graph_start_order(cat, cset("a", "m", "z", NULL), order, 8), 3);
+    CHECK_EQ(order[0], ci("m"));
+    CHECK_EQ(order[1], ci("z"));
+    CHECK_EQ(order[2], ci("a"));
+}
+
+static void test_start_order_max_too_small(void)
+{
+    int order[2];
+    load_fixture();
+    CHECK_EQ(pkos_graph_start_order(cat, cset("clockd", "logd", "probe", NULL), order, 2), -1);
+}
+
+int main(void)
+{
+    cat = calloc(1, sizeof *cat);
+    RUN(test_load_sorted);
+    RUN(test_lookups);
+    RUN(test_system_catalog_matches_fixture);
+    RUN(test_catalog_missing_dir);
+    RUN(test_catalog_rejects_duplicate_provider);
+    RUN(test_catalog_rejects_orphan_component);
+    RUN(test_catalog_rejects_component_in_two_features);
+    RUN(test_catalog_rejects_unknown_component_in_feature);
+    RUN(test_catalog_rejects_name_mismatch);
+    RUN(test_catalog_rejects_wrong_kind_in_dir);
+    RUN(test_catalog_reports_manifest_error_with_path);
+    RUN(test_catalog_rejects_dependency_cycle);
+    RUN(test_catalog_rejects_self_dependency);
+    RUN(test_catalog_ignores_other_files);
+    RUN(test_catalog_allows_unprovided_requires);
+    RUN(test_catalog_64_features_ok_65_rejected);
+    RUN(test_catalog_64_components_ok_65_rejected);
+    RUN(test_catalog_error_leaves_output_untouched);
+    RUN(test_remove_transitive);
+    RUN(test_remove_leaf);
+    RUN(test_remove_middle);
+    RUN(test_remove_locked);
+    RUN(test_remove_blocked_by_locked_dependent);
+    RUN(test_remove_unknown_and_inactive);
+    RUN(test_remove_ignores_preexisting_breakage);
+    RUN(test_remove_error_leaves_outputs_untouched);
+    RUN(test_add_closure);
+    RUN(test_add_without_extra);
+    RUN(test_add_unknown_and_active);
+    RUN(test_add_missing_provider);
+    RUN(test_check);
+    RUN(test_rejects_bits_outside_catalog);
+    RUN(test_components);
+    RUN(test_start_order);
+    RUN(test_start_order_subset);
+    RUN(test_start_order_ties_by_name);
+    RUN(test_start_order_max_too_small);
+    free(cat);
+    return CHECK_DONE();
+}

@@ -1,0 +1,4 @@
+kind = feature
+name = time
+title = 시계
+components = clockd

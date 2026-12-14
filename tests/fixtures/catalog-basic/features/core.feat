@@ -1,0 +1,5 @@
+kind = feature
+name = core
+title = 시스템 핵심
+components =
+locked = yes
