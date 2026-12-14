@@ -1,0 +1,4 @@
+kind = feature
+name = diagnostics
+title = 진단 도구
+components = probe

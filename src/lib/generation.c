@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "generation.h"
 #include "graph.h"
+#include "text.h"
 #include "util.h"
 
 #include <dirent.h>
@@ -233,16 +234,6 @@ static int open_features(struct ctx *c, unsigned id, int *out_fd)
     return 0;
 }
 
-static int valid_feature_name(const char *s, size_t n)
-{
-    if (n == 0 || n > 63 || s[0] < 'a' || s[0] > 'z')
-        return 0;
-    for (size_t i = 1; i < n; i++)
-        if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '-'))
-            return 0;
-    return 1;
-}
-
 static int read_gen(struct ctx *c, unsigned id, const struct pkos_catalog *cat, pkos_set *out)
 {
     static char buf[PKOS_GEN_FILE_MAX + 1];   /* not reentrant; the library is single-threaded */
@@ -281,7 +272,7 @@ static int read_gen(struct ctx *c, unsigned id, const struct pkos_catalog *cat, 
             return invalid(c, "generation %u: line %d: missing final newline", id, line);
         size_t n = (size_t)(nl - (buf + pos));
         const char *name = buf + pos;
-        if (!valid_feature_name(name, n))
+        if (!pkos_name_valid(name, n))
             return invalid(c, "generation %u: line %d: invalid feature name", id, line);
         char cur[64];
         memcpy(cur, name, n);

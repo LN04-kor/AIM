@@ -1,0 +1,7 @@
+kind = component
+name = probe
+version = 1
+exec = /pkos/bin/probe
+requires = time.now@1
+sandbox.ro_paths = /pkos/bin
+limits.memory = 16M

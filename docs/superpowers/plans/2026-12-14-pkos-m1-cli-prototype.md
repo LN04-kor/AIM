@@ -292,62 +292,48 @@ int pkos_gen_latest_valid(const char *state_dir, const struct pkos_catalog *, un
 ### Task 4: 통신 규약 명세와 메시지 코덱
 
 **Files:**
-- Create: `docs/protocol.md`, `src/lib/proto.{h,c}`, `tests/unit/test_proto.c`, `tests/fuzz/fuzz_proto.c`
+- Create: `docs/protocol.md`(규범 명세), `src/lib/proto.{h,c}`, `src/lib/text.{h,c}`(이름·인터페이스·텍스트 규칙 공용 구현. manifest와 generation도 이것을 쓴다), `tests/unit/test_proto.c`, `tests/fuzz/fuzz_proto.c`, `tests/fuzz/seeds/{proto,manifest}/`
+- Modify: `Makefile`(`fuzz-run` 타깃, 퍼저도 UB에서 멈춤)
 
 **Interfaces:**
-- Produces:
+- Produces (`src/lib/proto.h`. 형식의 정본은 `docs/protocol.md`):
 ```c
 #define PKOS_PROTO_VERSION 1
-#define PKOS_MSG_MAX 4096
+#define PKOS_MSG_MAX 4096            /* 헤더 포함 */
+#define PKOS_MSG_HDR 8
 #define PKOS_TLV_MAX 16
-enum pkos_msg_type {
-    PKOS_MSG_REGISTER = 1, PKOS_MSG_UNREGISTER = 2, PKOS_MSG_CONNECT = 3, PKOS_MSG_CONNECT_OK = 4,
-    PKOS_MSG_DENIED = 5, PKOS_MSG_INCOMING = 6, PKOS_MSG_RECONCILE = 7, PKOS_MSG_RESULT = 8,
-    PKOS_MSG_STATUS = 9,
-    PKOS_MSG_APP_BASE = 100   /* 부품 간 응용 메시지는 100 이상 */
-};
-enum pkos_tag { PKOS_TAG_NAME = 1, PKOS_TAG_IFACE = 2, PKOS_TAG_REASON = 3, PKOS_TAG_PEER = 4, PKOS_TAG_TEXT = 5 };
-enum pkos_deny { PKOS_DENY_NOT_DECLARED = 1, PKOS_DENY_NO_PROVIDER = 2, PKOS_DENY_MALFORMED = 3 };
-struct pkos_tlv { uint16_t tag; uint16_t len; uint16_t off; };
-struct pkos_msg {
-    uint16_t type; int n_tlv; struct pkos_tlv tlv[PKOS_TLV_MAX];
-    size_t body_len; uint8_t body[PKOS_MSG_MAX - 8];
-};
+enum pkos_msg_type { REGISTER=1, UNREGISTER=2, CONNECT=3, CONNECT_OK=4, DENIED=5, INCOMING=6,
+                     RECONCILE=7, RESULT=8, STATUS=9, APP_BASE=100 };   /* 0, 10..99 예약 */
+enum pkos_tag { NAME=1, IFACE=2, REASON=3, PEER=4, TEXT=5 };
+enum pkos_deny { NOT_DECLARED=1, NO_PROVIDER=2, MALFORMED=3 };
 void pkos_msg_init(struct pkos_msg *, uint16_t type);
-int  pkos_msg_put_str(struct pkos_msg *, uint16_t tag, const char *s);   /* 공간 부족이면 -1 */
-int  pkos_msg_put_u32(struct pkos_msg *, uint16_t tag, uint32_t v);
-int  pkos_msg_get_str(const struct pkos_msg *, uint16_t tag, char *dst, size_t dstlen); /* 없거나 안 맞으면 -1 */
-int  pkos_msg_get_u32(const struct pkos_msg *, uint16_t tag, uint32_t *out);
-ssize_t pkos_msg_encode(const struct pkos_msg *, uint8_t *out, size_t outlen);
-int  pkos_msg_decode(const uint8_t *in, size_t len, struct pkos_msg *out);
-int  pkos_msg_send(int sock, const struct pkos_msg *, int fd);      /* fd < 0 이면 첨부 없음 */
+int  pkos_msg_put_str/put_u32(...);   /* tag 0, 중복 tag, 17번째, 공간 부족이면 -1(메시지 불변) */
+int  pkos_msg_get_str(...);           /* 없음, NUL 포함, dst 부족이면 -1(dst 불변) */
+int  pkos_msg_get_text(...);          /* get_str + TEXT 규칙(UTF-8, LF/TAB 외 제어 문자 금지) */
+int  pkos_msg_get_u32(...);           /* 없음, 길이 ≠ 4면 -1 */
+ssize_t pkos_msg_encode(...);         /* decode가 거부할 메시지면 -1 */
+int  pkos_msg_decode(...);            /* 0 / -1, 오류 시 출력 불변 */
+int  pkos_msg_send(int sock, const struct pkos_msg *, int fd);
+    /* 0 / -1(errno). 잘못된 메시지나 fd 규칙 위반은 EINVAL. MSG_NOSIGNAL */
 int  pkos_msg_recv(int sock, struct pkos_msg *, int *fd_out);
-    /* 0 = 성공, 1 = EOF, -1 = 오류 또는 잘못된 메시지. 첨부 fd가 2개 이상이면 모두 닫고 -1.
-       fd가 없으면 *fd_out = -1. 잘못된 메시지에 붙은 fd도 닫는다 */
+    /* 0 정상, 1 EOF, 2 잘못된 메시지(받은 fd 모두 닫음, 연결은 계속 사용 가능), -1 소켓 오류 */
 ```
-- **와이어 형식(`docs/protocol.md`에 명세로 기록):**
-  - 전송: `AF_UNIX`, `SOCK_SEQPACKET`. 메시지 하나가 패킷 하나다.
-  - 헤더 8바이트, 리틀 엔디언: `u16 version`, `u16 type`, `u32 body_len`
-  - 본문: TLV의 나열. 각 TLV는 `u16 tag`, `u16 len`, `value`
-  - 문자열 값에는 NUL이 없어야 하고, 종료 NUL도 붙이지 않는다. u32 값은 4바이트다.
-  - fd는 `SCM_RIGHTS`로 최대 1개 첨부한다.
-  - 문서에는 Task 5와 Task 7에서 정하는 메시지 흐름(REGISTER, CONNECT, INCOMING, RECONCILE, STATUS)과 응용 메시지(Task 6)도 함께 기록한다.
+- **계획 대비 변경(사용자 보고 완료):**
+  - recv 반환값을 4가지로 나눴다. broker는 2면 `DENIED{MALFORMED}`로 응답하고 계속, -1이나 1이면 부품을 정리한다.
+  - 시스템 메시지(1~9)의 스키마(필수·허용 tag, 값 형식, fd 개수)를 codec이 encode·decode·send·recv 모두에서 검사한다. 응용 메시지(100~)는 구조만 검사한다.
+  - 중복 tag, tag 0, type 0, 예약 type 10~99는 잘못된 메시지다.
+  - `pkos_msg_get_text` 추가: 다른 부품이 보낸 텍스트를 터미널에 찍기 전에 검사한다.
 
-- [ ] **Step 1: 실패하는 테스트 작성** — `tests/unit/test_proto.c`
-  - `test_roundtrip`: CONNECT에 IFACE `"time.now@1"`를 넣고 encode → decode → get_str이 같은 문자열
-  - `test_fd_passing`: `socketpair(SOCK_SEQPACKET)`로 `pipe` 읽기 끝을 send → recv한 fd에서 pipe 쓰기 내용을 읽을 수 있음
-  - Review Focus 2번 항목에 대한 decode 테스트. 각각 -1이어야 한다.
-    - `test_decode_rejects_short_header`: 7바이트
-    - `test_decode_rejects_version`: version 2
-    - `test_decode_rejects_tlv_overrun`: TLV len이 본문 끝을 넘음
-    - `test_decode_rejects_17_tlvs`
-    - `test_decode_rejects_body_len_mismatch`
-    - `test_decode_rejects_nul_in_string`: get_str가 -1
-  - `test_recv_closes_extra_fds`: fd 2개를 첨부해 보냄 → recv -1. 보낸 쪽 pipe의 읽기 끝을 닫은 뒤 쓰기 시도 시 `EPIPE` 발생으로 수신 측 사본이 닫혔음을 확인
-- [ ] **Step 2: 실패 확인** — `make test-unit` / Expected: 링크 실패
-- [ ] **Step 3: `docs/protocol.md` 작성, 코덱과 송수신 구현** — `recvmsg`에 `MSG_CMSG_CLOEXEC`를 쓰고, `MSG_TRUNC`나 `MSG_CTRUNC`가 감지되면 -1을 반환한다.
-- [ ] **Step 4: 통과 확인** — `make test-unit` / Expected: PASS
-- [ ] **Step 5: 퍼저** — `tests/fuzz/fuzz_proto.c`(decode 후 모든 tag에 get_str 호출). Run: `make fuzz && build/fuzz/fuzz_proto -max_total_time=60` / Expected: 크래시 없음
+- [x] **Step 1: 실패하는 테스트 작성** — `tests/unit/test_proto.c`(24개)
+  - 정해진 바이트열(골든) 왕복, 모든 시스템 스키마의 정상형 왕복
+  - 프레이밍 거부: 헤더 0~7바이트(정확한 크기 힙 버퍼로 과다 읽기 검출), 버전 0/2, type 0/10/99, body_len 불일치(크게, 작게, TLV 경계에서 짧게), TLV 헤더 잘림, TLV 넘침, tag 0, 중복 tag, 17개 TLV, 4096/4097 경계, 16개 TLV
+  - 스키마 거부: 필수 tag 누락, 허용되지 않은 tag, 잘못된 IFACE/NAME/PEER, REASON 3·5바이트와 범위 밖 값, TEXT의 ESC·CR·잘못된 UTF-8·C1·NUL
+  - put/get 계약, encode 거부
+  - send/recv: fd 전달과 close-on-exec, 추가 fd 닫힘(EPIPE로 확인), fd 규칙 위반, 쓰레기 뒤 정상 메시지, 앞 4096바이트가 유효한 초과 패킷, 제어 데이터 잘림(40개 fd), SCM_CREDENTIALS 거부, EOF와 EBADF, 닫힌 상대에게 보내도 SIGPIPE 없음
+- [x] **Step 2: 실패 확인** — 링크 실패
+- [x] **Step 3: `docs/protocol.md` 작성, 코덱과 송수신 구현**
+- [x] **Step 4: 통과 확인** — `make test-unit`
+- [x] **Step 5: 퍼저** — `tests/fuzz/fuzz_proto.c`. 오라클: 독립 구현한 명세 검사기(UTF-8은 RFC 3629 바이트 범위표로)와 수락/거부 일치, 수락한 입력은 encode와 put 재조립 모두 원래 바이트열, 모든 tag의 접근자 결과가 원시 바이트와 일치. Run: `make fuzz-run FUZZ_TIME=60`
 - [ ] **Step 6: Commit** — `git commit -m "Add protocol spec and message codec with fd passing"`
 
 ---
@@ -378,7 +364,8 @@ void pkos_broker_free(struct pkos_broker *);
   - broker의 응답:
     - 허용: `socketpair(SOCK_SEQPACKET)`을 만들어 제공자에게 `INCOMING{IFACE, PEER=요청자}` + 한쪽 끝을, 요청자에게 `CONNECT_OK{IFACE}` + 다른 쪽 끝을 보낸 뒤 자기 사본은 닫는다.
     - 거부: `DENIED{IFACE, REASON}`
-  - 디코드 실패: `DENIED{REASON=MALFORMED}`
+  - `pkos_msg_recv`가 2(잘못된 메시지)면 `DENIED{REASON=MALFORMED}`로 응답하고 그 부품 소켓을 계속 서비스한다. 1(EOF)이나 -1(소켓 오류)이면 그 부품을 running에서 뺀다.
+  - 부품 소켓은 non-blocking으로 다룬다. 송신이 `EAGAIN`이면 그 부품을 정리한다(응답을 읽지 않는 부품이 broker를 멈추지 못하게).
   - 부품 소켓에서 EOF가 나면 해당 부품을 running에서 뺀다.
 - `pkos-broker` 실행 파일: `pkos-broker --catalog <system_dir>`. init 소켓은 fd 3이다. 로그는 `pkos-broker: allow clockd -> log.write@1 (logd)` 또는 `pkos-broker: deny probe -> log.write@1 (1)` 형식으로 stderr에 찍는다.
 
@@ -418,7 +405,7 @@ int pkos_broker_fd(void);   /* poll에 쓰기 위한 fd */
   - `log.write@1`: 클라이언트 → logd `LOG_WRITE=100{TEXT}`. 응답 없음.
   - `time.now@1`: 클라이언트 → clockd `TIME_GET=110`, clockd → `TIME_VALUE=111{TEXT=<CLOCK_REALTIME 초, 10진수>}`
 - **부품의 동작(출력은 stdout, 줄 단위, 각 줄마다 fflush):**
-  - `logd`: poll로 broker fd와 채널들을 감시한다. LOG_WRITE를 받으면 `logd: [<peer>] <text>`를 출력한다.
+  - `logd`: poll로 broker fd와 채널들을 감시한다. LOG_WRITE를 받으면 `pkos_msg_get_text`로 꺼내(TEXT 규칙 위반이면 버린다) `logd: [<peer>] <text>`를 출력한다. TEXT에 LF가 있으면 줄마다 같은 접두사를 붙인다.
   - `clockd`: 시작하면 `log.write@1`에 연결해 `clockd started`를 보낸다. 연결이 거부되면 `clockd: log.write@1 unavailable`을 출력하고 종료 코드 1로 끝난다. 이후 TIME_GET 요청에 응답한다.
   - `probe`: 시작 시 한 번 다음을 출력한 뒤 `pause()` 상태로 대기한다.
     - `probe: time.now@1 OK <값>` 또는 `probe: time.now@1 DENIED <n>`

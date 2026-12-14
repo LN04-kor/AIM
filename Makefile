@@ -2,7 +2,7 @@
 CC      := clang
 CFLAGS  := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -O2 -g
 SANFLAGS := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
-FUZZFLAGS := -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer
+FUZZFLAGS := -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 
 LIB_SRC  := $(wildcard src/lib/*.c)
 LIB_OBJ  := $(LIB_SRC:src/lib/%.c=build/obj/%.o)
@@ -14,7 +14,8 @@ UNIT_BIN := $(UNIT_SRC:tests/unit/%.c=build/test/%)
 FUZZ_SRC := $(wildcard tests/fuzz/fuzz_*.c)
 FUZZ_BIN := $(FUZZ_SRC:tests/fuzz/%.c=build/fuzz/%)
 
-.PHONY: all test-unit fuzz clean
+.PHONY: all test-unit fuzz fuzz-run clean
+.SECONDARY:
 
 all: build/libpkos.a
 
@@ -55,6 +56,17 @@ build/fuzz/%: tests/fuzz/%.c $(FUZZ_OBJ)
 	$(CC) $(CFLAGS) $(FUZZFLAGS) $< $(FUZZ_OBJ) -o $@
 
 fuzz: $(FUZZ_BIN)
+
+# Runs every fuzzer for FUZZ_TIME seconds from the committed seeds plus the
+# corpus accumulated under build/ (fuzz_<x> uses tests/fuzz/seeds/<x>).
+FUZZ_TIME ?= 60
+fuzz-run: $(FUZZ_BIN)
+	@for f in $(FUZZ_BIN); do n=$${f##*/fuzz_}; mkdir -p build/fuzz/corpus-$$n; \
+	  echo "== $$f ($(FUZZ_TIME)s)"; \
+	  if ! $$f build/fuzz/corpus-$$n tests/fuzz/seeds/$$n -max_total_time=$(FUZZ_TIME) \
+	    -artifact_prefix=build/fuzz/ > build/fuzz/$$n.log 2>&1; then \
+	    tail -30 build/fuzz/$$n.log; echo "FUZZ FAILED: $$f"; exit 1; fi; \
+	  grep -E '^Done' build/fuzz/$$n.log; done
 
 clean:
 	rm -rf build

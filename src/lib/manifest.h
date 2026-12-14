@@ -3,8 +3,8 @@
 #define PKOS_MANIFEST_H
 
 #include <stddef.h>
+#include "text.h"
 
-#define PKOS_NAME_MAX 64
 #define PKOS_PATH_MAX 256
 #define PKOS_LIST_MAX 16
 

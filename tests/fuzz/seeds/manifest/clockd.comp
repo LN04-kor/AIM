@@ -1,0 +1,8 @@
+kind = component
+name = clockd
+version = 1
+exec = /pkos/bin/clockd
+provides = time.now@1
+requires = log.write@1
+sandbox.ro_paths = /pkos/bin
+limits.memory = 16M
