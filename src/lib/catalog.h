@@ -7,8 +7,10 @@
 #define PKOS_CATALOG_MAX 64
 
 struct pkos_catalog {
-    int n_comp; struct pkos_manifest comp[PKOS_CATALOG_MAX];  /* sorted by name */
-    int n_feat; struct pkos_manifest feat[PKOS_CATALOG_MAX];  /* sorted by name */
+    /* Both arrays are sorted by manifest name in ascending byte (ASCII) order:
+     * '-' < '0'..'9' < 'a'..'z'. Indexes into them are the bits of pkos_set. */
+    int n_comp; struct pkos_manifest comp[PKOS_CATALOG_MAX];
+    int n_feat; struct pkos_manifest feat[PKOS_CATALOG_MAX];
 };
 
 typedef unsigned long long pkos_set;   /* bit i = catalog index i */

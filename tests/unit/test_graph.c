@@ -52,6 +52,15 @@ static pkos_set cset(const char *first, ...)
     return s;
 }
 
+/* Invariant promised by catalog.h: names strictly ascending in byte order. */
+static void check_sorted(void)
+{
+    for (int i = 1; i < cat->n_comp; i++)
+        CHECK(strcmp(cat->comp[i - 1].name, cat->comp[i].name) < 0);
+    for (int i = 1; i < cat->n_feat; i++)
+        CHECK(strcmp(cat->feat[i - 1].name, cat->feat[i].name) < 0);
+}
+
 static void load_fixture(void)
 {
     err[0] = '\0';
@@ -59,6 +68,7 @@ static void load_fixture(void)
         fprintf(stderr, "cannot load fixture: %s\n", err);
         abort();
     }
+    check_sorted();
 }
 
 static char tmpdir[64];
@@ -108,6 +118,8 @@ static int load_tmp(void)
     char cmd[128];
     err[0] = '\0';
     int r = pkos_catalog_load(tmpdir, cat, err, sizeof err);
+    if (r == 0)
+        check_sorted();
     snprintf(cmd, sizeof cmd, "rm -rf %s", tmpdir);
     if (system(cmd) != 0)
         abort();
@@ -129,6 +141,26 @@ static void test_load_sorted(void)
     CHECK_STREQ(cat->comp[1].name, "logd");
     CHECK_STREQ(cat->comp[2].name, "probe");
     CHECK_EQ(pkos_catalog_provider(cat, "time.now@1"), ci("clockd"));
+}
+
+static void test_sorted_by_name_not_file_name(void)
+{
+    /* '-' (0x2d) sorts before '.' (0x2e): file order would be
+     * log-agent.comp, log.comp, log1.comp but name order is log, log-agent, log1. */
+    new_tmp_catalog();
+    comp("log-agent", "", "");
+    comp("log", "", "");
+    comp("log1", "", "");
+    feat("net-tools", "log-agent", 0);
+    feat("net", "log", 0);
+    feat("net1", "log1", 0);
+    CHECK_EQ(load_tmp(), 0);
+    CHECK_STREQ(cat->comp[0].name, "log");
+    CHECK_STREQ(cat->comp[1].name, "log-agent");
+    CHECK_STREQ(cat->comp[2].name, "log1");
+    CHECK_STREQ(cat->feat[0].name, "net");
+    CHECK_STREQ(cat->feat[1].name, "net-tools");
+    CHECK_STREQ(cat->feat[2].name, "net1");
 }
 
 static void test_lookups(void)
@@ -526,6 +558,7 @@ int main(void)
 {
     cat = calloc(1, sizeof *cat);
     RUN(test_load_sorted);
+    RUN(test_sorted_by_name_not_file_name);
     RUN(test_lookups);
     RUN(test_system_catalog_matches_fixture);
     RUN(test_catalog_missing_dir);

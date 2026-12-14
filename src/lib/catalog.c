@@ -20,9 +20,17 @@ static int fail(char *err, size_t errlen, const char *fmt, ...)
     return -1;
 }
 
-static int cmp_names(const void *a, const void *b)
+/* Orders file names by their stem (the part before the extension), which is the
+ * manifest name. Comparing whole file names is wrong: '-' (0x2d) sorts before
+ * '.' (0x2e), so "log-agent.comp" < "log.comp" although "log" < "log-agent". */
+static int cmp_stems(const void *a, const void *b)
 {
-    return strcmp(*(char *const *)a, *(char *const *)b);
+    const char *x = *(char *const *)a, *y = *(char *const *)b;
+    size_t nx = strcspn(x, "."), ny = strcspn(y, ".");
+    int r = memcmp(x, y, nx < ny ? nx : ny);
+    if (r != 0)
+        return r;
+    return (nx > ny) - (nx < ny);
 }
 
 /* Reads every "<stem><ext>" file in dir/sub, sorted by name. */
@@ -54,7 +62,7 @@ static int load_kind(const char *dir, const char *sub, const char *ext, enum pko
         }
         n++;
     }
-    qsort(names, (size_t)n, sizeof names[0], cmp_names);
+    qsort(names, (size_t)n, sizeof names[0], cmp_stems);
 
     for (int i = 0; i < n; i++) {
         char merr[256];
